@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CircuitLab – Next-Gen Interactive Electronics Workbench</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+
+    <!-- ================= Left Sidebar: Project Manager ================= -->
+    <aside id="left-sidebar" class="sidebar sidebar-left" aria-label="Project Manager">
+      <button id="toggle-left-sidebar" class="sidebar-tab sidebar-tab-left" type="button" title="Toggle Project Manager">
+        <span class="tab-chevron">◀</span>
+      </button>
+
+      <div class="sidebar-inner">
+        <div class="sidebar-head">
+          <h2>Project Manager</h2>
+          <p>Save, load, export, or share circuits via URL</p>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Save &amp; Export</div>
+          <div class="pm-row">
+            <input id="save-name" class="input-text" type="text" placeholder="Circuit name (e.g. 555 Blinker)" maxlength="48" />
+            <button id="btn-save-local" class="btn btn-primary btn-small" type="button">Save</button>
+          </div>
+          <div class="pm-actions-grid">
+            <button id="btn-export-json" class="btn btn-small" type="button">Export .JSON</button>
+            <button id="btn-import-json" class="btn btn-small" type="button">Import .JSON</button>
+            <input id="file-import-json" type="file" accept=".json,application/json" hidden />
+          </div>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Share Circuit</div>
+          <button id="btn-share-link" class="btn btn-small btn-full" type="button">🔗 Copy Shareable Link</button>
+          <div id="share-feedback" class="pm-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Demo Presets</div>
+          <div id="preset-list" class="pm-list"></div>
+        </div>
+
+        <div class="pm-section pm-section-grow">
+          <div class="pm-label">Saved Circuits (Browser)</div>
+          <div id="saved-list" class="pm-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================= Main Area: Toolbar + Infinite Workbench ================= -->
+    <main class="main">
+      <header class="toolbar">
+        <div class="brand">
+          <span class="brand-mark">⚡</span>
+          <div class="brand-text">
+            <span class="brand-name">CircuitLab</span>
+            <span class="brand-sub">SPICE-Grade Workbench</span>
+          </div>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-group">
+          <button id="btn-clear" class="btn" type="button">Clear</button>
+          <button id="btn-delete" class="btn btn-danger" type="button" disabled>Delete</button>
+          <button id="btn-rotate" class="btn" type="button" disabled>Rotate (R)</button>
+          <button id="btn-demo" class="btn btn-primary" type="button">Load Demo</button>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <!-- Property editor for the selected component / wire -->
+        <div id="inspector" class="inspector" aria-live="polite"></div>
+
+        <div id="status" class="status-pill" data-state="idle">
+          <span class="status-dot"></span>
+          <span id="status-text">Add a power source</span>
+        </div>
+      </header>
+
+      <section class="workbench">
+        <canvas id="workbench-canvas"></canvas>
+
+        <!-- Floating Viewport Controls -->
+        <div class="viewport-hud">
+          <button id="btn-zoom-out" class="hud-btn" type="button" title="Zoom Out">−</button>
+          <span id="zoom-readout" class="hud-zoom">100%</span>
+          <button id="btn-zoom-in" class="hud-btn" type="button" title="Zoom In">+</button>
+          <div class="hud-sep"></div>
+          <button id="btn-reset-view" class="hud-btn hud-btn-wide" type="button" title="Reset Zoom & Pan">Reset View (100%)</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================= Right Sidebar: Categorized Components Store ================= -->
+    <aside id="right-sidebar" class="sidebar sidebar-right" aria-label="Components Store">
+      <button id="toggle-right-sidebar" class="sidebar-tab sidebar-tab-right" type="button" title="Toggle Components Store">
+        <span class="tab-chevron">▶</span>
+      </button>
+
+      <div class="sidebar-inner">
+        <div class="sidebar-head">
+          <h2>Components Store</h2>
+          <p>Drag onto workbench or double-click to place</p>
+        </div>
+
+        <div class="store-search-wrap">
+          <input id="store-search" class="input-text" type="search" placeholder="Search parts (e.g. 555, MOSFET, Zener)..." />
+        </div>
+
+        <div id="component-store" class="component-store"></div>
+      </div>
+    </aside>
+
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+  <script defer src="/_vercel/insights/script.js"></script>
+</body>
+</html>
