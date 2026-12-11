@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CircuitLab — Admin Panel</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: Inter, system-ui, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; padding: 24px; }
+    .container { max-width: 900px; margin: 0 auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
+    .btn { padding: 9px 16px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; cursor: pointer; font-weight: 600; text-decoration: none; font-size: 13px; }
+    .btn:hover { background: #334155; }
+    .btn-del { padding: 5px 10px; border-radius: 6px; border: 1px solid #dc2626; background: transparent; color: #fca5a5; cursor: pointer; font-size: 12px; font-weight: 600; }
+    .btn-del:hover { background: #dc2626; color: #fff; }
+    .stat-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 22px 24px; margin-bottom: 24px; display: inline-block; min-width: 260px; }
+    .stat-title { color: #94a3b8; font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; font-weight: 700; }
+    .stat-num { font-size: 40px; font-weight: 800; color: #38bdf8; margin-top: 6px; }
+    .table-wrap { overflow-x: auto; border-radius: 12px; border: 1px solid #334155; }
+    table { width: 100%; border-collapse: collapse; background: #1e293b; }
+    th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid #334155; font-size: 14px; }
+    th { background: #020617; color: #94a3b8; font-size: 12px; text-transform: uppercase; }
+    .empty-msg { text-align: center; color: #64748b; padding: 24px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>⚡ CircuitLab Admin Panel</h1>
+      <div style="display:flex; gap:10px;">
+        <a href="index.html" class="btn">← Back to Workbench</a>
+        <button id="logout-btn" class="btn" style="border-color:#dc2626; color:#fca5a5;">Logout</button>
+      </div>
+    </div>
+
+    <div class="stat-card">
+      <div class="stat-title">Total Registered Users</div>
+      <div class="stat-num" id="total-users">0</div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Username</th>
+            <th>Email</th>
+            <th>Joined Date</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="users-tbody">
+          <tr><td colspan="5" class="empty-msg">Loading users...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const API_URL = 'https://circuitsimulator.onrender.com';
+    const token = localStorage.getItem('circuitlab_token');
+
+    async function loadAdminData() {
+      if (!token) {
+        window.location.href = 'index.html';
+        return;
+      }
+      const res = await fetch(`${API_URL}/api/admin/stats`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok) {
+        alert('Access denied. Admin privileges required.');
+        window.location.href = 'index.html';
+        return;
+      }
+      const data = await res.json();
+      const regularUsers = data.users.filter(u => u.role !== 'admin');
+      document.getElementById('total-users').textContent = regularUsers.length;
+
+      const tbody = document.getElementById('users-tbody');
+      if (regularUsers.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty-msg">No users registered yet.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = regularUsers.map((u, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td><b>${u.username}</b></td>
+          <td>${u.email}</td>
+          <td>${new Date(u.createdAt).toLocaleString()}</td>
+          <td>
+            <button class="btn-del" onclick="deleteUser('${u._id}', '${u.username}')">Delete</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    async function deleteUser(id, name) {
+      if (!confirm('Delete user "' + name + '"?')) return;
+      const res = await fetch(`${API_URL}/api/admin/users/${id}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) loadAdminData();
+    }
+
+    document.getElementById('logout-btn').onclick = () => {
+      localStorage.removeItem('circuitlab_token');
+      window.location.href = 'index.html';
+    };
+
+    loadAdminData();
+  </script>
+</body>
+</html>
