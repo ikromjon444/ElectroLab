@@ -132,6 +132,9 @@
   const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   let mode = 'login';
+  let heartbeatTimer = null;
+  let heartbeatToken = null;
+  let heartbeatInFlight = false;
   const gate = document.getElementById('auth-gate');
   const errEl = document.getElementById('auth-err');
   const userField = document.getElementById('field-username');
@@ -194,6 +197,64 @@
     }
   };
 
+  function stopHeartbeat() {
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    heartbeatToken = null;
+    heartbeatInFlight = false;
+  }
+
+  async function sendHeartbeat(token) {
+    if (!token || document.visibilityState !== 'visible' || heartbeatInFlight) return;
+
+    heartbeatInFlight = true;
+    try {
+      const res = await fetch(`${API_URL}/api/ping`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+
+      // A deleted account or expired token must no longer retain a local session.
+      if ((res.status === 401 || res.status === 404) && localStorage.getItem('circuitlab_token') === token) {
+        localStorage.removeItem('circuitlab_token');
+        stopHeartbeat();
+        gate.classList.remove('hidden');
+        const bar = document.getElementById('auth-toolbar-bar');
+        if (bar) bar.innerHTML = '';
+      }
+    } catch {
+      // A temporary network failure should not log the user out.
+    } finally {
+      heartbeatInFlight = false;
+    }
+  }
+
+  function startHeartbeat(token) {
+    if (!token) {
+      stopHeartbeat();
+      return;
+    }
+    if (heartbeatToken === token && heartbeatTimer !== null) return;
+
+    stopHeartbeat();
+    heartbeatToken = token;
+    // Send once immediately, then every 30 seconds while the tab is visible.
+    void sendHeartbeat(token);
+    heartbeatTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void sendHeartbeat(token);
+    }, 30 * 1000);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    const token = localStorage.getItem('circuitlab_token');
+    if (document.visibilityState === 'visible' && token) {
+      startHeartbeat(token);
+      void sendHeartbeat(token);
+    }
+  });
+
   async function syncAuthState() {
     const toolbar = document.querySelector('.toolbar');
     let bar = document.getElementById('auth-toolbar-bar');
@@ -208,6 +269,7 @@
 
     const token = localStorage.getItem('circuitlab_token');
     if (!token) {
+      stopHeartbeat();
       gate.classList.remove('hidden');
       if (bar) bar.innerHTML = '';
       return;
@@ -219,6 +281,7 @@
       });
       if (!res.ok) {
         localStorage.removeItem('circuitlab_token');
+        stopHeartbeat();
         gate.classList.remove('hidden');
         if (bar) bar.innerHTML = '';
         return;
@@ -226,6 +289,7 @@
 
       const { user } = await res.json();
       gate.classList.add('hidden');
+      startHeartbeat(token);
 
       if (bar) {
         bar.innerHTML = `
@@ -235,6 +299,7 @@
         `;
         document.getElementById('btn-logout').onclick = () => {
           localStorage.removeItem('circuitlab_token');
+          stopHeartbeat();
           document.getElementById('auth-form').reset();
           gate.classList.remove('hidden');
           bar.innerHTML = '';
