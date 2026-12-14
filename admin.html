@@ -59,6 +59,7 @@
   <script>
     const API_URL = 'https://circuitsimulator.onrender.com';
     const token = localStorage.getItem('circuitlab_token');
+    const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     async function loadAdminData() {
       if (!token) {
@@ -69,7 +70,8 @@
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (!res.ok) {
-        alert('Access denied. Admin privileges required.');
+        if (res.status === 401) localStorage.removeItem('circuitlab_token');
+        alert(res.status === 401 ? 'Session expired. Please sign in again.' : 'Access denied. Admin privileges required.');
         window.location.href = 'index.html';
         return;
       }
@@ -86,11 +88,11 @@
       tbody.innerHTML = regularUsers.map((u, i) => `
         <tr>
           <td>${i + 1}</td>
-          <td><b>${u.username}</b></td>
-          <td>${u.email}</td>
+          <td><b>${esc(u.username)}</b></td>
+          <td>${esc(u.email)}</td>
           <td>${new Date(u.createdAt).toLocaleString()}</td>
           <td>
-            <button class="btn-del" onclick="deleteUser('${u._id}', '${u.username}')">Delete</button>
+            <button class="btn-del" data-id="${esc(u._id)}" data-name="${esc(u.username)}">Delete</button>
           </td>
         </tr>
       `).join('');
@@ -104,6 +106,11 @@
       });
       if (res.ok) loadAdminData();
     }
+
+    document.getElementById('users-tbody').addEventListener('click', (e) => {
+      const b = e.target.closest('.btn-del');
+      if (b) deleteUser(b.dataset.id, b.dataset.name);
+    });
 
     document.getElementById('logout-btn').onclick = () => {
       localStorage.removeItem('circuitlab_token');

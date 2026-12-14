@@ -1,13 +1,14 @@
 /* Infinite Zoom & Pan Canvas Workbench, Interaction Controller & Main Loop. */
 import {
   GRID_SIZE, MAJOR_EVERY, FONT, COLORS, MIN_ZOOM, MAX_ZOOM,
-  snap, clamp, drawText, roundRect, tracePath, nextWireColor, LED_GLOW_COMPOSITE
+  snap, clamp, drawText, TERMINAL_HIT_RADIUS, WIRE_HIT_TOLERANCE, HANDLE_HIT_RADIUS, roundRect, tracePath, nextWireColor, LED_GLOW_COMPOSITE
 } from './config.js';
 import {
   COMPONENT_REGISTRY, createComponent, Switch, PushButton, Potentiometer,
   Component, LED, RGBLED
 } from './components.js';
 import { Wire } from './wire.js';
+import { fx } from './fx.js';
 import { Simulator } from './physics.js';
 import { initUI } from './ui.js';
 
@@ -49,6 +50,17 @@ class Workbench {
     this.lastTs = 0;
     this.lastStatus = '';
 
+    // Touch state
+    this.touches = new Map();   // pointerId -> screen point
+    this.pinch = null;
+    this.gestureLock = false;   // true until every finger lifts after a pinch
+    this.pointerType = 'mouse';
+    this.bendTap = null;
+    this.longPress = null;
+    this.draftBar = document.getElementById('draft-bar');
+    document.getElementById('btn-draft-undo')?.addEventListener('click', () => this.undoDraft());
+    document.getElementById('btn-draft-cancel')?.addEventListener('click', () => { this.draft = null; this.hover = null; });
+
     this.bindEvents();
     this.resize();
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
@@ -57,9 +69,15 @@ class Workbench {
 
   resize() {
     const parent = this.canvas.parentElement;
-    this.dpr = window.devicePixelRatio || 1;
+    const oldW = this.width, oldH = this.height;
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.width = parent.clientWidth;
     this.height = parent.clientHeight;
+    // Keep the same spot centred when rotating the phone or opening a panel.
+    if (oldW && oldH) {
+      this.panX += (this.width - oldW) / 2;
+      this.panY += (this.height - oldH) / 2;
+    }
     this.canvas.width = Math.max(1, Math.floor(this.width * this.dpr));
     this.canvas.height = Math.max(1, Math.floor(this.height * this.dpr));
     this.glowCanvas.width = this.canvas.width;
@@ -105,6 +123,44 @@ class Workbench {
     this.onViewChange(this.zoom);
   }
 
+  /** Zoom and pan so the whole circuit is visible. */
+  fitView() {
+    if (!this.sim.components.length) { this.resetView(); return; }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const grow = (x, y) => {
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y);
+      x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+    };
+    for (const c of this.sim.components) {
+      const b = c.bounds;
+      for (const [x, y] of [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]]) {
+        const r = c.rotateVector(x, y);
+        grow(c.x + r.x, c.y + r.y);
+      }
+      c.terminals.forEach((_, i) => { const p = c.terminalPos(i); grow(p.x, p.y); });
+    }
+    for (const w of this.sim.wires) for (const p of w.computePath()) grow(p.x, p.y);
+
+    const compact = this.width < 700 || this.height < 420;
+    const pad = compact ? 16 : 48;
+    const right = compact ? 56 : 0;   // room for the zoom buttons
+    const availW = Math.max(80, this.width - pad * 2 - right);
+    // On phones the inspector card floats over the bottom of the canvas.
+    const card = document.getElementById('inspector');
+    const bottom = card && getComputedStyle(card).position === 'fixed' ? card.offsetHeight : 0;
+    const availH = Math.max(80, this.height - pad * 2 - bottom);
+    this.zoom = clamp(Math.min(availW / (x1 - x0 || 1), availH / (y1 - y0 || 1)), MIN_ZOOM, 1);
+    this.panX = (this.width - right) / 2 - (x0 + x1) / 2 * this.zoom;
+    this.panY = (this.height - bottom) / 2 - (y0 + y1) / 2 * this.zoom;
+    this.onViewChange(this.zoom);
+  }
+
+  undoDraft() {
+    if (!this.draft) return;
+    if (this.draft.points.length) this.draft.points.pop();
+    else { this.draft = null; this.hover = null; }
+  }
+
   /* ---------- Public Actions ---------- */
   addComponent(type, worldX, worldY) {
     const comp = createComponent(type, 0, 0);
@@ -139,19 +195,34 @@ class Workbench {
 
   clearAll() {
     this.sim.clear();
+    fx.clear();
     this.drag = null; this.panDrag = null; this.wpDrag = null;
     this.knobDrag = null; this.draft = null; this.hover = null;
     this.select(null);
   }
 
   /* ---------- Hit Testing (World Coordinates) ---------- */
+  /** World-space hit radius that stays at least `screenPx` wide on screen. */
+  hitRadius(base, screenPx) {
+    return this.pointerType === 'touch' ? Math.max(base, screenPx / this.zoom) : base;
+  }
   findTerminal(p) {
     const comps = this.sim.components;
+    let best = null, bestDist = this.hitRadius(TERMINAL_HIT_RADIUS, 18);
     for (let i = comps.length - 1; i >= 0; i--) {
-      const idx = comps[i].terminalAt(p.x, p.y);
-      if (idx >= 0) return { comp: comps[i], index: idx };
+      comps[i].terminals.forEach((_, index) => {
+        const t = comps[i].terminalPos(index);
+        const d = Math.hypot(p.x - t.x, p.y - t.y);
+        if (d <= bestDist) { best = { comp: comps[i], index }; bestDist = d; }
+      });
     }
-    return null;
+    // The enlarged finger radius must not steal touches from a component body.
+    if (best && bestDist > TERMINAL_HIT_RADIUS && !this.draft && this.findComponent(p)) return null;
+    return best;
+  }
+  findWaypoint(wire, p) {
+    const r = this.hitRadius(HANDLE_HIT_RADIUS, 20);
+    return wire.waypoints.findIndex(w => Math.hypot(p.x - w.x, p.y - w.y) <= r);
   }
   findComponent(p) {
     const comps = this.sim.components;
@@ -160,7 +231,7 @@ class Workbench {
   }
   findWire(p) {
     const wires = this.sim.wires;
-    for (let i = wires.length - 1; i >= 0; i--) if (wires[i].hitTest(p.x, p.y)) return wires[i];
+    for (let i = wires.length - 1; i >= 0; i--) if (wires[i].hitTest(p.x, p.y, this.hitRadius(WIRE_HIT_TOLERANCE, 16))) return wires[i];
     return null;
   }
 
@@ -170,13 +241,14 @@ class Workbench {
     c.addEventListener('pointerdown', e => this.onPointerDown(e));
     c.addEventListener('pointermove', e => this.onPointerMove(e));
     c.addEventListener('pointerup', e => this.onPointerUp(e));
-    c.addEventListener('pointercancel', () => {
-      this.drag = null; this.panDrag = null; this.wpDrag = null; this.knobDrag = null;
-      if (this.pressedButton) { this.pressedButton.onRelease(); this.pressedButton = null; }
+    c.addEventListener('pointercancel', e => {
+      this.touches.delete(e.pointerId);
+      if (!this.touches.size) { this.pinch = null; this.gestureLock = false; }
+      this.cancelGesture();
     });
 
     c.addEventListener('dblclick', e => {
-      if (this.draft) return;
+      if (this.draft || this.pointerType === 'touch') return;   // touch uses long-press
       const p = this.getWorldPoint(e);
       const wire = this.findWire(p);
       if (wire) { wire.insertWaypoint(p.x, p.y); this.select(wire); }
@@ -184,14 +256,11 @@ class Workbench {
 
     c.addEventListener('contextmenu', e => {
       e.preventDefault();
+      if (this.pointerType === 'touch') return;
       const p = this.getWorldPoint(e);
-      if (this.draft) {
-        if (this.draft.points.length) this.draft.points.pop();
-        else this.draft = null;
-        return;
-      }
+      if (this.draft) { this.undoDraft(); return; }
       if (this.selection instanceof Wire) {
-        const i = this.selection.waypointAt(p.x, p.y);
+        const i = this.findWaypoint(this.selection, p);
         if (i >= 0) this.selection.waypoints.splice(i, 1);
       }
     });
@@ -271,10 +340,58 @@ class Workbench {
     });
   }
 
+  clearLongPress() {
+    clearTimeout(this.longPress?.timer);
+    this.longPress = null;
+  }
+
+  cancelGesture() {
+    this.clearLongPress();
+    this.bendTap = null;
+    this.drag = null; this.panDrag = null; this.wpDrag = null; this.knobDrag = null;
+    this.hover = null;
+    if (this.draft?.fromPress) this.draft = null;
+    if (this.pressedButton) { this.pressedButton.onRelease(); this.pressedButton = null; }
+  }
+
+  pinchState() {
+    const [a, b] = [...this.touches.values()];
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, dist: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
+  }
+
+  /** Long-press on a wire adds a bend; on a bend handle removes it. */
+  startLongPress(sp, p) {
+    this.clearLongPress();
+    this.longPress = {
+      x: sp.x, y: sp.y,
+      timer: setTimeout(() => {
+        this.longPress = null;
+        const sel = this.selection;
+        if (!(sel instanceof Wire)) return;
+        const i = this.findWaypoint(sel, p);
+        if (i >= 0) sel.waypoints.splice(i, 1);
+        else sel.insertWaypoint(p.x, p.y, this.hitRadius(WIRE_HIT_TOLERANCE + 4, 18));
+        this.wpDrag = null;
+        navigator.vibrate?.(15);
+      }, 500),
+    };
+  }
+
   onPointerDown(e) {
     this.canvas.setPointerCapture(e.pointerId);
+    this.pointerType = e.pointerType || 'mouse';
     const sp = this.getScreenPoint(e);
     const p = this.screenToWorld(sp.x, sp.y);
+    if (this.pointerType === 'touch') {
+      if (e.isPrimary) { this.touches.clear(); this.gestureLock = false; this.pinch = null; }
+      this.touches.set(e.pointerId, sp);
+      if (this.touches.size === 2) {
+        this.cancelGesture();
+        this.pinch = this.pinchState();
+        this.gestureLock = true;
+      }
+      if (this.gestureLock) return;
+    }
     this.screenPointer = sp;
     this.pointer = p;
 
@@ -294,15 +411,15 @@ class Workbench {
         if (t.comp !== this.draft.comp) this.finishDraft(t);
         return;
       }
-      const spSnap = { x: snap(p.x), y: snap(p.y) };
-      const last = this.draft.points[this.draft.points.length - 1];
-      if (!last || last.x !== spSnap.x || last.y !== spSnap.y) this.draft.points.push(spSnap);
+      // The bend is added on release, so a pinch never leaves a stray point.
+      this.bendTap = { x: sp.x, y: sp.y, world: p };
       return;
     }
 
     // 1) Pin starts a wire
     const term = this.findTerminal(p);
     if (term) {
+      if (this.pointerType === 'touch') this.select(null);   // make room for the draft bar
       this.draft = {
         comp: term.comp, term: term.index, points: [],
         color: nextWireColor(), fromPress: true,
@@ -312,8 +429,12 @@ class Workbench {
 
     // 2) Waypoint handle on selected wire
     if (this.selection instanceof Wire) {
-      const i = this.selection.waypointAt(p.x, p.y);
-      if (i >= 0) { this.wpDrag = { wire: this.selection, index: i }; return; }
+      const i = this.findWaypoint(this.selection, p);
+      if (i >= 0) {
+        this.wpDrag = { wire: this.selection, index: i };
+        if (this.pointerType === 'touch') this.startLongPress(sp, p);
+        return;
+      }
     }
 
     // 3) Component hit
@@ -342,6 +463,7 @@ class Workbench {
     const wire = this.findWire(p);
     if (wire) {
       this.select(wire);
+      if (this.pointerType === 'touch') this.startLongPress(sp, p);
       return;
     }
 
@@ -358,6 +480,22 @@ class Workbench {
 
   onPointerMove(e) {
     const sp = this.getScreenPoint(e);
+    if (this.touches.has(e.pointerId)) {
+      this.touches.set(e.pointerId, sp);
+      if (this.pinch && this.touches.size >= 2) {
+        const next = this.pinchState();
+        this.zoomAt(this.pinch.x, this.pinch.y, next.dist / this.pinch.dist);
+        this.panX += next.x - this.pinch.x;
+        this.panY += next.y - this.pinch.y;
+        this.pinch = next;
+      }
+      if (this.gestureLock) return;
+    }
+    if (this.longPress) {
+      if (Math.hypot(sp.x - this.longPress.x, sp.y - this.longPress.y) < 10) return;
+      this.clearLongPress();
+    }
+    const slop = this.pointerType === 'touch' ? 10 : 4;
     const p = this.screenToWorld(sp.x, sp.y);
     this.screenPointer = sp;
     this.pointer = p;
@@ -365,7 +503,7 @@ class Workbench {
     if (this.panDrag) {
       const dx = sp.x - this.panDrag.startScreenX;
       const dy = sp.y - this.panDrag.startScreenY;
-      if (!this.panDrag.moved && Math.hypot(dx, dy) > 3) this.panDrag.moved = true;
+      if (!this.panDrag.moved && Math.hypot(dx, dy) > slop) this.panDrag.moved = true;
       this.panX = this.panDrag.origPanX + dx;
       this.panY = this.panDrag.origPanY + dy;
       return;
@@ -383,7 +521,7 @@ class Workbench {
 
     if (this.drag) {
       const d = this.drag;
-      if (!d.moved && Math.hypot(p.x - d.startX, p.y - d.startY) > 4 / this.zoom) {
+      if (!d.moved && Math.hypot(p.x - d.startX, p.y - d.startY) > slop / this.zoom) {
         d.moved = true;
         if (this.pressedButton) { this.pressedButton.onRelease(); this.pressedButton = null; }
       }
@@ -397,7 +535,7 @@ class Workbench {
     this.hover = this.findTerminal(p);
     if (this.spacePressed) { this.canvas.style.cursor = 'grab'; return; }
     if (this.draft || this.hover) { this.canvas.style.cursor = 'crosshair'; return; }
-    if (this.selection instanceof Wire && this.selection.waypointAt(p.x, p.y) >= 0) {
+    if (this.selection instanceof Wire && this.findWaypoint(this.selection, p) >= 0) {
       this.canvas.style.cursor = 'move'; return;
     }
     const comp = this.findComponent(p);
@@ -408,6 +546,21 @@ class Workbench {
 
   onPointerUp(e) {
     const p = this.getWorldPoint(e);
+    this.clearLongPress();
+    if (this.touches.delete(e.pointerId) && this.gestureLock) {
+      this.pinch = null;
+      if (!this.touches.size) this.gestureLock = false;
+      return;
+    }
+    if (this.bendTap) {
+      const sp = this.getScreenPoint(e);
+      if (this.draft && Math.hypot(sp.x - this.bendTap.x, sp.y - this.bendTap.y) <= 12) {
+        const at = { x: snap(this.bendTap.world.x), y: snap(this.bendTap.world.y) };
+        const last = this.draft.points[this.draft.points.length - 1];
+        if (!last || last.x !== at.x || last.y !== at.y) this.draft.points.push(at);
+      }
+      this.bendTap = null;
+    }
 
     if (this.pressedButton) {
       this.pressedButton.onRelease();
@@ -436,12 +589,13 @@ class Workbench {
     if (this.drag) {
       const d = this.drag;
       if (!d.moved) {
-        d.comp.onClick();
+        d.comp.onClick(p.x, p.y);
         this.onSelectionChange(d.comp);
       }
       this.drag = null;
       this.canvas.style.cursor = 'grab';
     }
+    if (this.pointerType === 'touch') this.hover = null;
   }
 
   finishDraft(target) {
@@ -466,7 +620,10 @@ class Workbench {
     this.sim.step(dt);
     for (const c of this.sim.components) c.update(dt, time);
     for (const w of this.sim.wires) w.update(dt);
+    fx.update(dt);
+    fx.sound.hiss(this.sim.components.reduce((m, c) => Math.max(m, c.ventLevel || 0), 0));
     this.render(time);
+    if (this.draftBar && this.draftBar.hidden === !!this.draft) this.draftBar.hidden = !this.draft;
 
     const st = this.sim.status;
     const sig = st.state + st.text;
@@ -486,7 +643,7 @@ class Workbench {
 
     // Apply camera pan & zoom for infinite grid, glows, components, and wires
     ctx.save();
-    ctx.translate(this.panX, this.panY);
+    ctx.translate(this.panX + fx.shakeX, this.panY + fx.shakeY);
     ctx.scale(this.zoom, this.zoom);
 
     this.drawInfiniteGrid(ctx);
@@ -518,20 +675,20 @@ class Workbench {
     for (const c of this.sim.components) c.draw(ctx, { selected: c === this.selection, time });
     for (const w of this.sim.wires) w.draw(ctx, { selected: w === this.selection, time });
 
+    fx.draw(ctx);
     this.drawHover(ctx);
     this.drawDraftWorld(ctx);
     ctx.restore();
 
+    if (fx.flash > 0) {
+      ctx.fillStyle = `rgba(255, 244, 214, ${fx.flash})`;
+      ctx.fillRect(0, 0, this.width, this.height);
+    }
+
     // Screen-space HUD overlays
-    this.drawDraftBanner(ctx);
     this.drawBanners(ctx);
 
-    if (this.sim.components.length === 0) {
-      drawText(ctx, 'Drag components from the store onto the infinite workbench',
-        this.width / 2, this.height / 2 - 12, 'rgba(100, 116, 139, 0.85)', 16, 600);
-      drawText(ctx, 'Scroll wheel to zoom  ·  Drag empty space to pan  ·  Click pins to wire',
-        this.width / 2, this.height / 2 + 14, 'rgba(100, 116, 139, 0.65)', 13, 500);
-    }
+    if (this.sim.components.length === 0) this.drawEmptyState(ctx);
   }
 
   drawInfiniteGrid(ctx) {
@@ -626,38 +783,53 @@ class Workbench {
     }
   }
 
-  drawDraftBanner(ctx) {
-    if (!this.draft) return;
-    const text = 'Click to add a bend  ·  click a pin to finish  ·  right-click undoes  ·  Esc cancels';
-    ctx.font = `600 12px ${FONT}`;
-    const tw = ctx.measureText(text).width + 28;
-    const x = this.width / 2 - tw / 2, y = this.height - 46;
-    ctx.save();
-    ctx.shadowColor = 'rgba(15, 23, 42, 0.18)';
-    ctx.shadowBlur = 12;
-    roundRect(ctx, x, y, tw, 30, 15);
-    ctx.fillStyle = '#0f172a';
-    ctx.fill();
-    ctx.restore();
-    drawText(ctx, text, this.width / 2, y + 15.5, '#f8fafc', 12, 600);
+  wrapText(ctx, text, maxWidth, font) {
+    ctx.font = font;
+    const lines = [''];
+    for (const word of text.split(' ')) {
+      const next = lines[lines.length - 1] ? `${lines[lines.length - 1]} ${word}` : word;
+      if (ctx.measureText(next).width <= maxWidth || !lines[lines.length - 1]) lines[lines.length - 1] = next;
+      else lines.push(word);
+    }
+    return lines;
   }
 
   drawBanners(ctx) {
     const w = this.sim.warnings[0];
     if (!w) return;
-    const text = `⚠  ${w.text}`;
-    ctx.font = `700 13px ${FONT}`;
-    const tw = ctx.measureText(text).width + 36;
-    const x = this.width / 2 - tw / 2, y = 16;
+    const narrow = this.width < 700;
+    const size = narrow ? 12 : 13;
+    const left = narrow ? 8 : 16;
+    const space = this.width - left - (narrow ? 66 : 16);   // keep clear of zoom buttons
+    const font = `700 ${size}px ${FONT}`;
+    const lines = this.wrapText(ctx, `⚠  ${w.text}`, space - 28, font);
+    const tw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 32;
+    const h = lines.length * (size + 5) + 18;
+    const cx = left + space / 2, y = 12;
     ctx.save();
     ctx.shadowColor = 'rgba(15, 23, 42, 0.22)';
     ctx.shadowBlur = 16;
     ctx.shadowOffsetY = 4;
-    roundRect(ctx, x, y, tw, 36, 18);
+    roundRect(ctx, cx - tw / 2, y, tw, h, 16);
     ctx.fillStyle = w.level === 'danger' ? '#dc2626' : '#f59e0b';
     ctx.fill();
     ctx.restore();
-    drawText(ctx, text, this.width / 2, y + 18.5, '#ffffff', 13, 700);
+    lines.forEach((line, i) => drawText(ctx, line, cx, y + 9 + (i + 0.5) * (size + 5), '#ffffff', size, 700));
+  }
+
+  drawEmptyState(ctx) {
+    const touch = window.matchMedia('(pointer: coarse)').matches;
+    const blocks = touch
+      ? [['Tap the + button to add components', 15, 600], ['Pinch to zoom · drag to move · tap pins to wire', 12.5, 500]]
+      : [['Drag components from the store onto the infinite workbench', 16, 600], ['Scroll wheel to zoom  ·  Drag empty space to pan  ·  Click pins to wire', 13, 500]];
+    let y = this.height / 2 - 16;
+    for (const [text, size, weight] of blocks) {
+      for (const line of this.wrapText(ctx, text, this.width - 48, `${weight} ${size}px ${FONT}`)) {
+        drawText(ctx, line, this.width / 2, y, 'rgba(100, 116, 139, 0.85)', size, weight);
+        y += size + 8;
+      }
+      y += 6;
+    }
   }
 }
 

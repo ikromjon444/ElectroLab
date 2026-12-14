@@ -11,7 +11,7 @@
  *    74HC00, CD4017, stateful CALC-ALU keypad calculator controller, and Back-EMF DC Motors.
  */
 
-import { clamp, formatAmps } from './config.js';
+import { clamp, formatAmps, GMIN } from './config.js';
 import {
   Battery,
   DCPowerSupply,
@@ -49,7 +49,7 @@ const NONLINEAR_TYPES = new Set([
   'diode', 'zener',
   'npn', '2n2222', 'pnp',
   'mosfet', 'pmosfet',
-  'lm358', '74hc00', 'cd4511', '74ls83', 'calc-mcu',
+  'lm358', '74hc00', 'cd4511', '74ls83', 'calc-mcu', 'arduino-uno',
 ]);
 
 function smoothForwardPart(x, width) {
@@ -490,8 +490,22 @@ class Simulator {
       buckets.get(key).push(terminal);
     }
 
+    // Internal pin unions let multi-pin boards expose shared rails as wireable terminals.
+    for (const component of this.components) {
+      const shorts = component.internalShorts?.();
+      if (!shorts) continue;
+      for (const [a, b] of shorts) {
+        const ka = component.terminalKey(a), kb = component.terminalKey(b);
+        union(ka, kb);
+        terminalContacts.push([ka, kb]);
+      }
+    }
+
     const firstSource = this.components.find(c => this.isPowerSource(c));
-    const groundKey = firstSource ? firstSource.terminalKey(0) : terminals[0]?.key;
+    const board = this.components.find(c => Number.isInteger(c.groundTerminal));
+    const groundKey = firstSource ? firstSource.terminalKey(0)
+      : board ? board.terminalKey(board.groundTerminal)
+      : terminals[0]?.key;
     const groundRoot = groundKey === undefined ? null : find(groundKey);
     const nodeByRoot = new Map();
     if (groundRoot !== null) nodeByRoot.set(groundRoot, 0);
@@ -511,10 +525,12 @@ class Simulator {
 
   seedNonlinearInitialGuess(guess) {
     for (const component of this.components) {
-      if (!this.isPowerSource(component)) continue;
-      const [neg, pos] = component.nodes;
-      if (pos !== 0) guess[pos] = guess[neg] + component.voltage;
+      if (this.isPowerSource(component)) {
+        const [neg, pos] = component.nodes;
+        if (pos !== 0) guess[pos] = guess[neg] + component.voltage;
+      }
     }
+    for (const component of this.components) component.seedInitialGuess?.(guess);
   }
 
   isNonlinearCircuit() {
@@ -896,6 +912,20 @@ class Simulator {
 
     this.warnings = [];
 
+    for (const component of this.components) {
+      const warning = component.getWarnings?.();
+      if (warning) this.warnings.push(warning);
+    }
+
+    const caps = this.components.filter(c => c.ratedVoltage !== undefined);
+    if (caps.some(c => c.exploded)) {
+      this.warnings.push({ level: 'danger', text: 'Capacitor exploded! Select it and press Replace.' });
+    }
+    const failing = caps.find(c => !c.exploded && c.fault);
+    if (failing) {
+      this.warnings.unshift({ level: 'warn', text: `Capacitor overheating: ${failing.fault}!` });
+    }
+
     if (leds.some(led => led.burnt)) {
       this.warnings.push({
         level: 'danger',
@@ -918,8 +948,13 @@ class Simulator {
 
     if (this.warnings.length) {
       const top = this.warnings[0];
-      const text = top.text.startsWith('LED burned') ? 'LED burned out'
+      const text = top.text.startsWith('Arduino ATmega328P burned') ? 'Arduino MCU burned out'
+        : top.text.startsWith('Arduino Uno overheating') ? 'Arduino overheating'
+        : top.text.startsWith('Arduino USB') ? 'Arduino USB fuse tripped'
+        : top.text.startsWith('LED burned') ? 'LED burned out'
         : top.text.startsWith('Over-current') ? 'Over-current warning'
+        : top.text.startsWith('Capacitor exploded') ? 'Capacitor exploded'
+        : top.text.startsWith('Capacitor over') ? 'Capacitor overheating'
         : 'Short circuit warning';
       this.status = { state: top.level, text };
       return;
@@ -928,6 +963,11 @@ class Simulator {
     const totalCurrent = sources.reduce((sum, s) => sum + Math.abs(s.iFlow || 0), 0);
     if (totalCurrent >= OPEN_CIRCUIT_CURRENT) {
       this.status = { state: 'closed', text: `Circuit closed – ${formatAmps(totalCurrent)}` };
+      return;
+    }
+    const usbBoard = this.components.find(c => c.type === 'arduino-uno' && c.powered && !c.burnt);
+    if (usbBoard) {
+      this.status = { state: 'closed', text: `Arduino Uno powered · ${usbBoard.railVoltage.toFixed(2)}V rail` };
       return;
     }
 

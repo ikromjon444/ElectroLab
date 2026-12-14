@@ -99,7 +99,7 @@ class Wire {
     return -1;
   }
 
-  insertWaypoint(px, py) {
+  insertWaypoint(px, py, tol = WIRE_HIT_TOLERANCE + 4) {
     let pts = this.computePath();
     if (this.waypoints.length === 0 && pts.length > 4) {
       this.waypoints = pts.slice(2, pts.length - 2).map(p => ({ x: p.x, y: p.y }));
@@ -110,7 +110,7 @@ class Wire {
       const c = closestOnSegment(px, py, pts[i], pts[i + 1]);
       if (!best || c.dist < best.dist) { best = c; bestSeg = i; }
     }
-    if (!best || best.dist > WIRE_HIT_TOLERANCE + 4) return false;
+    if (!best || best.dist > tol) return false;
     let idx = 0;
     for (let k = 0; k <= bestSeg; k++) if (pts[k].wp >= 0) idx = pts[k].wp + 1;
     this.waypoints.splice(idx, 0, { x: snap(best.x), y: snap(best.y) });
@@ -214,4 +214,4 @@ class Wire {
   }
 }
 
-export { Wire };
+export { Wire };

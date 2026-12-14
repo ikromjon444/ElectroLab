@@ -13,7 +13,7 @@ const NEWTON_MAX_ITERATIONS = 60;
 const FONT = '"Inter","Segoe UI",system-ui,-apple-system,sans-serif';
 const LED_GLOW_COMPOSITE = 'screen';
 
-const MIN_ZOOM = 0.25;
+const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 3.0;
 
 // Digital IC model parameters. Logic inputs are evaluated relative to the IC supply.

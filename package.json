@@ -1,6 +1,0 @@
-{
-  "type": "module",
-  "scripts": {
-    "test": "node tests/digital-ics.test.mjs && node tests/pocket-calculator.test.mjs && node tests/preset-build.test.mjs && node tests/pocket-calculator-preset-mna.test.mjs"
-  }
-}

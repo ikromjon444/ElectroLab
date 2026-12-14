@@ -7,6 +7,8 @@ import {
   CMOS_LOGIC_THRESHOLD_RATIO, TTL_LOGIC_THRESHOLD, LOGIC_OUTPUT_RESISTANCE,
   CALCULATOR_KEY_THRESHOLD, CALCULATOR_MIN_SUPPLY, SEVEN_SEGMENT_DIGITS
 } from './config.js';
+import { fx } from './fx.js';
+import { createArduinoUnoClass } from './arduino.js';
 
 let nextComponentId = 1;
 export function setNextComponentId(id) { nextComponentId = Math.max(nextComponentId, id); }
@@ -660,12 +662,154 @@ class Potentiometer extends Component {
   }
 }
 
-class Capacitor extends Component {
+/**
+ * Shared failure model. Over-voltage (or reverse polarity on electrolytics) heats the
+ * capacitor: swelling -> venting smoke -> explosion. Bigger capacitance takes longer
+ * to fail and explodes harder.
+ */
+class BlowableCapacitor extends Component {
+  initFailure(ratedVoltage, polarized) {
+    this.ratedVoltage = ratedVoltage;
+    this.polarized = polarized;
+    this.heat = 0;            // 0 … 1
+    this.exploded = false;
+    this.forced = false;      // "Blow up" button
+    this.fault = null;
+    this.emit = 0;
+    this.creak = 0;
+    this.wobble = 0;
+  }
+
+  /** 0 (10 nF) … 1 (1000 µF and above), logarithmic. */
+  get blastSize() { return clamp((Math.log10(Math.max(0.01, this.capacitance)) + 2) / 5, 0, 1); }
+  get swell() { return clamp(this.heat / 0.55, 0, 1); }
+  get ventLevel() { return this.exploded ? 0 : clamp((this.heat - 0.55) / 0.45, 0, 1); }
+
+  failureProperties() {
+    return [
+      { key: 'ratedVoltage', label: 'Max voltage', type: 'number', unit: 'V', min: 1, max: 450, step: 1 },
+      { type: 'button', label: '💥 Blow up', action: c => { if (!c.exploded) c.forced = true; } },
+      { type: 'button', label: 'Replace', action: c => c.replace() },
+    ];
+  }
+
+  replace() {
+    this.heat = 0;
+    this.exploded = false;
+    this.forced = false;
+    this.fault = null;
+    this.previousVoltage = 0;
+  }
+
+  failureReadout() {
+    if (this.exploded) return 'EXPLODED · press Replace';
+    if (this.fault) return `DANGER: ${this.fault} · ${formatVolts(this.vDrop)}`;
+    return null;
+  }
+
+  update(dt) {
+    if (this.exploded) {
+      // The remains keep smouldering for a few seconds.
+      if (this.smoulder > 0) {
+        this.smoulder -= dt;
+        if (Math.random() < dt * 9) fx.smoke(this.x, this.y, { size: 5 + 7 * this.blastSize, dark: 0.4, spread: 9, rise: 35 });
+      }
+      return;
+    }
+    const reversed = this.polarized && this.vDrop < -1.5;
+    const volts = Math.abs(this.vDrop);
+    const over = volts > this.ratedVoltage * 1.15;
+    this.fault = reversed ? 'reverse polarity' : over ? 'over-voltage' : this.forced ? 'overload' : null;
+
+    if (!this.fault) { this.heat = Math.max(0, this.heat - dt * 0.5); return; }
+
+    const fuse = 1.4 + 2.6 * this.blastSize;                      // seconds until the bang
+    const severity = over ? clamp(volts / this.ratedVoltage, 1, 2) : 1;
+    this.heat += dt * severity / fuse;
+    this.wobble += dt * (20 + 60 * this.heat);
+
+    this.creak -= dt;
+    if (this.creak <= 0 && this.heat > 0.12) {
+      fx.sound.tick();
+      this.creak = 0.45 - 0.38 * this.heat;
+    }
+
+    if (this.heat > 0.4) {
+      this.emit += dt * (4 + 45 * this.ventLevel);
+      while (this.emit >= 1) {
+        this.emit -= 1;
+        fx.smoke(this.x, this.y - 28, { size: 3 + 6 * this.blastSize + 3 * this.ventLevel, dark: this.ventLevel * 0.35, spread: 16, rise: 40 + 70 * this.ventLevel });
+        if (this.ventLevel > 0.5 && Math.random() < 0.25) fx.spark(this.x, this.y - 30, 120);
+      }
+    }
+
+    if (this.heat >= 1) this.explode();
+  }
+
+  explode() {
+    this.exploded = true;
+    this.forced = false;
+    this.heat = 1;
+    this.fault = null;
+    this.smoulder = 2 + 3 * this.blastSize;
+    fx.explode(this.x, this.y - 8, this.blastSize, this.polarized);
+  }
+
+  /** Swelling, shaking and overheating glow around the normal drawing. */
+  drawFailing(ctx, drawNormal) {
+    const s = this.swell;
+    ctx.save();
+    if (this.heat > 0) {
+      ctx.translate(Math.sin(this.wobble) * 2.2 * this.heat, 0);
+      ctx.translate(0, 26);
+      ctx.scale(1 + 0.3 * s, 1 + 0.12 * s);
+      ctx.translate(0, -26);
+    }
+    drawNormal();
+    if (this.heat > 0.1) {
+      const g = ctx.createRadialGradient(0, -6, 2, 0, -6, 34);
+      g.addColorStop(0, `rgba(239,68,68,${0.75 * this.heat})`);
+      g.addColorStop(1, 'rgba(239,68,68,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(0, -6, 34, 0, Math.PI * 2); ctx.fill();
+    }
+    if (s > 0.3 && this.polarized) {      // bulging top with the vent splitting open
+      ctx.beginPath(); ctx.ellipse(0, -31, 20, 4 + 8 * s, 0, Math.PI, Math.PI * 2);
+      ctx.fillStyle = '#cbd5e1'; ctx.fill();
+      ctx.strokeStyle = '#475569'; ctx.lineWidth = 1; ctx.stroke();
+      strokeLine(ctx, -9 * s, -34 - 5 * s, 9 * s, -34 - 5 * s);
+      strokeLine(ctx, 0, -32 - 9 * s, 0, -31);
+    }
+    ctx.restore();
+  }
+
+  /** Burnt, torn-open remains. */
+  drawRemains(ctx, halfWidth, top, bottom) {
+    const soot = ctx.createRadialGradient(0, 0, 4, 0, 0, halfWidth * 2.4);
+    soot.addColorStop(0, 'rgba(15,23,42,.55)');
+    soot.addColorStop(1, 'rgba(15,23,42,0)');
+    ctx.fillStyle = soot;
+    ctx.beginPath(); ctx.arc(0, 0, halfWidth * 2.4, 0, Math.PI * 2); ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(-halfWidth, bottom);
+    [[-1.15, 0.35], [-0.7, 0.62], [-0.55, 0], [-0.15, 0.55], [0.2, 0.15], [0.45, 0.7], [1.2, 0.2]]
+      .forEach(([x, h]) => ctx.lineTo(x * halfWidth, top + h * (bottom - top)));
+    ctx.lineTo(halfWidth, bottom);
+    ctx.closePath();
+    ctx.fillStyle = '#1f2937'; ctx.fill();
+    ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1.5; ctx.stroke();
+    drawText(ctx, '💥 BLOWN', 0, bottom - 9, '#fca5a5', 9, 800);
+  }
+}
+
+class Capacitor extends BlowableCapacitor {
   constructor(x, y, capacitance = 100) {
     super('capacitor', x, y);
     this.capacitance = capacitance; // microfarads
     this.previousVoltage = 0;
     this.timeStep = 1 / 60;
+    this.initFailure(capacitance >= 100 ? 16 : 25, true);
     this.bounds = { x0: -27, y0: -37, x1: 27, y1: 36 };
     this.terminals = [
       { x: -12, y: 48, dx: 0, dy: 1, label: '+' },
@@ -675,14 +819,18 @@ class Capacitor extends Component {
   get displayName() { return 'Electrolytic Capacitor'; }
   get capacitanceFarads() { return Math.max(1e-12, this.capacitance * 1e-6); }
   getProperties() {
-    return [{ key: 'capacitance', label: 'Capacitance', type: 'number', unit: 'µF', min: 0.1, max: 100000, step: 10 }];
+    return [...this.failureProperties(), { key: 'capacitance', label: 'Capacitance', type: 'number', unit: 'µF', min: 0.1, max: 100000, step: 10 }];
   }
-  getReadout() { return `${formatVolts(this.vDrop)} · ${formatAmps(this.iFlow)} · ${formatFarads(this.capacitance)}`; }
-  serializeProps() { return { capacitance: this.capacitance }; }
-  deserializeProps(d) { if (d.capacitance !== undefined) this.capacitance = d.capacitance; }
+  getReadout() { return this.failureReadout() || `${formatVolts(this.vDrop)} · ${formatAmps(this.iFlow)} · ${formatFarads(this.capacitance)}`; }
+  serializeProps() { return { capacitance: this.capacitance, ratedVoltage: this.ratedVoltage }; }
+  deserializeProps(d) {
+    if (d.capacitance !== undefined) this.capacitance = d.capacitance;
+    if (d.ratedVoltage !== undefined) this.ratedVoltage = d.ratedVoltage;
+  }
 
   stamp(mna, guess, dt = this.timeStep) {
     const [p, n] = this.nodes;
+    if (this.exploded) { mna.conductance(p, n, GMIN); return; }   // blown = open circuit
     const g = this.capacitanceFarads / Math.max(dt, 1e-7);
     mna.conductance(p, n, g);
     mna.inject(p, g * this.previousVoltage);
@@ -691,12 +839,20 @@ class Capacitor extends Component {
   readResult(v, inject) {
     const vd = v[this.nodes[0]] - v[this.nodes[1]];
     const g = this.capacitanceFarads / Math.max(this.timeStep, 1e-7);
-    const i = g * (vd - this.previousVoltage);
+    const i = this.exploded ? 0 : g * (vd - this.previousVoltage);
     this.vDrop = vd; this.iFlow = i;
     inject(0, -i); inject(1, i);
   }
-  commitStep() { this.previousVoltage = this.vDrop; }
+  commitStep() { this.previousVoltage = this.exploded ? 0 : this.vDrop; }
   drawBody(ctx) {
+    if (this.exploded) {
+      drawLead(ctx, -12, 23, -12, 48); drawLead(ctx, 12, 23, 12, 48);
+      this.drawRemains(ctx, 25, -30, 27);
+      return;
+    }
+    this.drawFailing(ctx, () => this.drawIntact(ctx));
+  }
+  drawIntact(ctx) {
     drawLead(ctx, -12, 23, -12, 48); drawLead(ctx, 12, 23, 12, 48);
     ctx.save(); ctx.shadowColor = 'rgba(15,23,42,.32)'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
     roundRect(ctx, -25, -34, 50, 61, 9);
@@ -712,18 +868,20 @@ class Capacitor extends Component {
 
     ctx.beginPath(); ctx.ellipse(0, -31, 22, 5, 0, 0, Math.PI * 2);
     ctx.fillStyle = metalGradient(ctx, 0, -36, 0, -26); ctx.fill(); ctx.strokeStyle = '#64748b'; ctx.stroke();
-    drawText(ctx, formatFarads(this.capacitance), 0, -3, '#eff6ff', 9.5, 800);
+    drawText(ctx, formatFarads(this.capacitance), 0, -8, '#eff6ff', 9.5, 800);
+    drawText(ctx, `${this.ratedVoltage}V`, -4, 5, '#bfdbfe', 8.5, 700);
     drawText(ctx, '−', 16, 12, '#1e293b', 13, 900);
     drawText(ctx, '+', -12, 32, '#dc2626', 10, 900);
   }
 }
 
-class CeramicCapacitor extends Component {
+class CeramicCapacitor extends BlowableCapacitor {
   constructor(x, y, capacitance = 0.1) {
     super('ceramic-cap', x, y);
     this.capacitance = capacitance; // µF (0.1 µF = 100 nF)
     this.previousVoltage = 0;
     this.timeStep = 1 / 60;
+    this.initFailure(50, false);
     this.bounds = { x0: -22, y0: -28, x1: 22, y1: 26 };
     this.terminals = [
       { x: -10, y: 40, dx: 0, dy: 1, label: '1' },
@@ -733,11 +891,14 @@ class CeramicCapacitor extends Component {
   get displayName() { return 'Ceramic Disc Capacitor'; }
   get capacitanceFarads() { return Math.max(1e-12, this.capacitance * 1e-6); }
   getProperties() {
-    return [{ key: 'capacitance', label: 'Capacitance', type: 'number', unit: 'µF', min: 0.001, max: 10, step: 0.01 }];
+    return [...this.failureProperties(), { key: 'capacitance', label: 'Capacitance', type: 'number', unit: 'µF', min: 0.001, max: 10, step: 0.01 }];
   }
-  getReadout() { return `${formatVolts(this.vDrop)} · ${formatAmps(this.iFlow)} · ${formatFarads(this.capacitance)}`; }
-  serializeProps() { return { capacitance: this.capacitance }; }
-  deserializeProps(d) { if (d.capacitance !== undefined) this.capacitance = d.capacitance; }
+  getReadout() { return this.failureReadout() || `${formatVolts(this.vDrop)} · ${formatAmps(this.iFlow)} · ${formatFarads(this.capacitance)}`; }
+  serializeProps() { return { capacitance: this.capacitance, ratedVoltage: this.ratedVoltage }; }
+  deserializeProps(d) {
+    if (d.capacitance !== undefined) this.capacitance = d.capacitance;
+    if (d.ratedVoltage !== undefined) this.ratedVoltage = d.ratedVoltage;
+  }
 
   get eiaCode() {
     const pF = Math.max(10, Math.round(this.capacitance * 1e6));
@@ -748,6 +909,7 @@ class CeramicCapacitor extends Component {
 
   stamp(mna, guess, dt = this.timeStep) {
     const [a, b] = this.nodes;
+    if (this.exploded) { mna.conductance(a, b, GMIN); return; }   // blown = open circuit
     const g = this.capacitanceFarads / Math.max(dt, 1e-7);
     mna.conductance(a, b, g);
     mna.inject(a, g * this.previousVoltage);
@@ -756,13 +918,21 @@ class CeramicCapacitor extends Component {
   readResult(v, inject) {
     const vd = v[this.nodes[0]] - v[this.nodes[1]];
     const g = this.capacitanceFarads / Math.max(this.timeStep, 1e-7);
-    const i = g * (vd - this.previousVoltage);
+    const i = this.exploded ? 0 : g * (vd - this.previousVoltage);
     this.vDrop = vd; this.iFlow = i;
     inject(0, -i); inject(1, i);
   }
-  commitStep() { this.previousVoltage = this.vDrop; }
+  commitStep() { this.previousVoltage = this.exploded ? 0 : this.vDrop; }
 
   drawBody(ctx) {
+    if (this.exploded) {
+      drawLead(ctx, -10, 12, -10, 40); drawLead(ctx, 10, 12, 10, 40);
+      this.drawRemains(ctx, 19, -22, 12);
+      return;
+    }
+    this.drawFailing(ctx, () => this.drawIntact(ctx));
+  }
+  drawIntact(ctx) {
     drawLead(ctx, -10, 12, -10, 40);
     drawLead(ctx, 10, 12, 10, 40);
 
@@ -2903,6 +3073,8 @@ class Heatsink extends Component {
   }
 }
 
+const ArduinoUno = createArduinoUnoClass(Component);
+
 const COMPONENT_REGISTRY = {
   // Power & Switches
   battery: Battery,
@@ -2955,6 +3127,7 @@ const COMPONENT_REGISTRY = {
   cd4511: CD4511Decoder,
   '74ls83': AdderSubtractor74LS83,
   'calc-mcu': PocketCalculatorController,
+  'arduino-uno': ArduinoUno,
   cd4017: CD4017Counter,
   // Sensors, Outputs & Thermal
   dcmotor: DCMotor,
@@ -3019,6 +3192,6 @@ export {
   NE555Timer, LM358OpAmp, Logic74HC00, CD4511Decoder, AdderSubtractor74LS83,
   PocketCalculatorController, CD4017Counter,
   DCMotor, ActiveBuzzer, LDRSensor, NTCThermistor, SevenSegmentDisplay, Relay,
-  Voltmeter, Ammeter, Heatsink,
+  Voltmeter, Ammeter, Heatsink, ArduinoUno,
   LED_STYLES, COMPONENT_REGISTRY, createComponent, diodeOperatingPoint, mosfetOperatingPoint
 };

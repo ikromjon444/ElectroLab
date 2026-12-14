@@ -6,11 +6,19 @@ import {
   PocketCalculatorController, SevenSegmentDisplay, createComponent, setNextComponentId
 } from './components.js';
 import { Wire } from './wire.js';
+import { fx } from './fx.js';
 import { Simulator } from './physics.js';
 
 const STORAGE_KEY = 'circuitlab_saved_circuits_v2';
 
 const STORE_CATEGORIES = [
+  {
+    id: 'microcontrollers',
+    title: 'Microcontrollers & Arduino',
+    items: [
+      { type: 'arduino-uno', title: 'Arduino Uno R3 · ATmega328P', sub: '31 wireable pins · C++ Sketch Editor · USB/VIN power' },
+    ],
+  },
   {
     id: 'power',
     title: 'Power & Switches',
@@ -119,10 +127,11 @@ export class App {
       onViewChange: zoom => this.onViewChange(zoom),
     });
 
-    this.buildCategorizedStore();
     this.bindSidebars();
+    this.buildCategorizedStore();
     this.bindProjectManager();
     this.bindToolbar();
+    this.bindArduinoIDE();
     this.onSelectionChange(null);
 
     // Load circuit from URL hash if shared link was opened
@@ -131,6 +140,7 @@ export class App {
     setInterval(() => {
       const sel = this.workbench.selection;
       if (this.readoutEl && sel) this.readoutEl.textContent = sel.getReadout();
+      this.refreshArduinoIDE();
     }, 120);
   }
 
@@ -162,7 +172,6 @@ export class App {
       for (const item of cat.items) {
         const card = document.createElement('div');
         card.className = 'component-card';
-        card.draggable = true;
         card.dataset.type = item.type;
         card.dataset.searchText = `${item.title} ${item.sub} ${cat.title}`.toLowerCase();
 
@@ -190,11 +199,21 @@ export class App {
           e.dataTransfer.setData('text/plain', item.type);
           e.dataTransfer.effectAllowed = 'copy';
         });
-        card.addEventListener('dblclick', () => {
+        const place = () => {
           const off = (added++ % 6) * GRID_SIZE * 2;
           const center = this.workbench.screenToWorld(this.workbench.width / 2, this.workbench.height / 2);
           this.workbench.addComponent(item.type, center.x + off - 40, center.y + off - 40);
+        };
+        // Touch screens: a single tap places the part. Mouse: drag or double-click.
+        const isTouch = () => window.matchMedia('(pointer: coarse)').matches;
+        card.addEventListener('click', () => {
+          if (!isTouch() && !this.compact.matches) return;
+          place();
+          if (this.compact.matches) this.closePanels();
+          this.toast(`${item.title} added`);
         });
+        card.addEventListener('dblclick', () => { if (!isTouch() && !this.compact.matches) place(); });
+        card.draggable = !isTouch();
       }
 
       section.append(header, body);
@@ -216,21 +235,89 @@ export class App {
     });
   }
 
-  /* ---------- Sidebar Collapse Toggles & Viewport HUD ---------- */
+  /* ---------- Side panels (desktop columns / phone sheets) & Viewport HUD ---------- */
   bindSidebars() {
-    const leftSidebar = document.getElementById('left-sidebar');
-    const rightSidebar = document.getElementById('right-sidebar');
+    this.compact = window.matchMedia('(max-width: 960px), (max-height: 520px)');
+    this.panels = [document.getElementById('left-sidebar'), document.getElementById('right-sidebar')];
+    this.backdrop = document.getElementById('sidebar-backdrop');
+    const toggleIds = { 'toggle-left-sidebar': 'left-sidebar', 'toggle-right-sidebar': 'right-sidebar' };
 
-    document.getElementById('toggle-left-sidebar')?.addEventListener('click', () => {
-      leftSidebar.classList.toggle('collapsed');
-    });
-    document.getElementById('toggle-right-sidebar')?.addEventListener('click', () => {
-      rightSidebar.classList.toggle('collapsed');
-    });
+    // Capture phase + stopPropagation: exactly one handler ever toggles a panel.
+    document.addEventListener('click', e => {
+      const btn = e.target.closest?.('#toggle-left-sidebar, #toggle-right-sidebar, [data-panel], [data-close-panels], #sidebar-backdrop');
+      if (!btn) return;
+      e.stopPropagation();
+      const id = btn.dataset.panel || toggleIds[btn.id];
+      if (id) this.togglePanel(document.getElementById(id));
+      else this.closePanels();
+    }, true);
 
+    document.querySelectorAll('[data-proxy]').forEach(btn => {
+      btn.addEventListener('click', () => document.getElementById(btn.dataset.proxy)?.click());
+    });
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') this.closePanels(); });
+    this.compact.addEventListener('change', () => { this.closePanels(); this.syncPanelButtons(); });
+
+    // Swipe a sheet down by its header to close it.
+    for (const panel of this.panels) {
+      const head = panel.querySelector('.sidebar-head');
+      let startY = null;
+      head.addEventListener('pointerdown', e => { startY = e.target.closest('button') ? null : e.clientY; if (startY !== null) head.setPointerCapture(e.pointerId); });
+      head.addEventListener('pointerup', e => { if (startY !== null && e.clientY - startY > 50) this.closePanels(); startY = null; });
+    }
+
+    document.getElementById('btn-sound')?.addEventListener('click', e => {
+      fx.sound.setMuted(!fx.sound.muted);
+      e.currentTarget.textContent = fx.sound.muted ? '🔇' : '🔊';
+      e.currentTarget.setAttribute('aria-pressed', String(!fx.sound.muted));
+    });
     document.getElementById('btn-zoom-in')?.addEventListener('click', () => this.workbench.zoomBy(1.2));
     document.getElementById('btn-zoom-out')?.addEventListener('click', () => this.workbench.zoomBy(1 / 1.2));
-    document.getElementById('btn-reset-view')?.addEventListener('click', () => this.workbench.resetView());
+    document.getElementById('btn-reset-view')?.addEventListener('click', () => this.workbench.fitView());
+    this.zoomReadoutEl?.addEventListener('click', () => this.workbench.zoomBy(1 / this.workbench.zoom));
+    this.syncPanelButtons();
+  }
+
+  togglePanel(panel) {
+    if (this.compact.matches) {
+      const open = !panel.classList.contains('open');
+      this.closePanels();
+      panel.classList.toggle('open', open);
+      this.backdrop.classList.toggle('is-visible', open);
+      document.activeElement?.blur();
+    } else {
+      panel.classList.toggle('collapsed');
+    }
+    this.syncPanelButtons();
+  }
+
+  closePanels() {
+    this.panels.forEach(p => p.classList.remove('open'));
+    this.backdrop.classList.remove('is-visible');
+    document.activeElement?.blur();
+    this.syncPanelButtons();
+  }
+
+  syncPanelButtons() {
+    for (const [btnId, panel] of [['toggle-left-sidebar', this.panels[0]], ['toggle-right-sidebar', this.panels[1]]]) {
+      const open = this.compact.matches ? panel.classList.contains('open') : !panel.classList.contains('collapsed');
+      document.getElementById(btnId)?.setAttribute('aria-expanded', String(open));
+    }
+  }
+
+  toast(text) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
+  }
+
+  /** Called after a whole circuit is loaded: close sheets and show all of it. */
+  showLoadedCircuit() {
+    if (this.compact.matches) this.closePanels();
+    this.workbench.fitView();
   }
 
   onViewChange(zoom) {
@@ -289,7 +376,7 @@ export class App {
       this.simulator.addWire(new Wire(cA, w.fromTerm, cB, w.toTerm, w.waypoints || [], w.color));
     }
 
-    this.workbench.resetView();
+    this.showLoadedCircuit();
     return true;
   }
 
@@ -354,6 +441,8 @@ export class App {
     // Demo Presets
     const presetList = document.getElementById('preset-list');
     const presets = [
+      { title: '💥 Capacitor Blast Lab', sub: 'Close a switch and watch it blow (sound on)', fn: () => this.loadBlastDemo() },
+      { title: 'Arduino Uno R3 · Blink', sub: 'Powered over USB · D13/L LED toggles every 500ms', fn: () => this.loadArduinoDemo() },
       { title: 'LED & Toggle Switch', sub: 'Basic 9V DC loop', fn: () => this.loadDemo() },
       { title: 'FA-130 DC Motor + Speed Pot', sub: 'Motor & potentiometer drive', fn: () => this.loadMotorDemo() },
       { title: 'NE555 Astable LED Flasher', sub: '1 Hz square-wave oscillator', fn: () => this.load555Demo() },
@@ -377,6 +466,7 @@ export class App {
       this.setSavedCircuits(list.slice(0, 25));
       nameInput.value = '';
       this.renderSavedList();
+      this.toast('Circuit saved');
     });
 
     // Export .JSON file
@@ -438,7 +528,10 @@ export class App {
   }
 
   bindToolbar() {
-    document.getElementById('btn-clear').addEventListener('click', () => this.workbench.clearAll());
+    document.getElementById('btn-clear').addEventListener('click', () => {
+      if (this.compact.matches && this.simulator.components.length && !confirm('Clear the whole workbench?')) return;
+      this.workbench.clearAll();
+    });
     this.deleteBtn.addEventListener('click', () => this.workbench.deleteSelected());
     document.getElementById('btn-demo').addEventListener('click', () => this.loadDemo());
     this.rotateBtn?.addEventListener('click', () => this.workbench.rotateSelected());
@@ -449,9 +542,215 @@ export class App {
     this.statusText.textContent = st.text;
   }
 
+  /* ---------- Arduino IDE: editor, compiler feedback & Serial Monitor ---------- */
+  bindArduinoIDE() {
+    const byId = id => document.getElementById(id);
+    this.ide = {
+      modal: byId('arduino-ide-modal'),
+      code: byId('ide-code-input'),
+      highlight: byId('ide-highlight-code'),
+      highlightPane: byId('ide-highlight'),
+      lineNumbers: byId('ide-line-numbers'),
+      status: byId('ide-statusbar'),
+      statusMessage: byId('ide-status-message'),
+      serialPanel: byId('ide-serial-panel'),
+      serialOutput: byId('ide-serial-output'),
+      serialBaud: byId('ide-serial-baud'),
+      examples: byId('ide-examples'),
+      board: null,
+      lastSerialRevision: -1,
+    };
+    const ide = this.ide;
+    if (!ide.modal || !ide.code) return;
+
+    byId('ide-close')?.addEventListener('click', () => this.closeArduinoIDE());
+    ide.modal.querySelector('[data-ide-close]')?.addEventListener('click', () => this.closeArduinoIDE());
+    byId('ide-verify')?.addEventListener('click', () => this.verifyArduinoSketch());
+    byId('ide-upload')?.addEventListener('click', () => this.uploadArduinoSketch());
+    byId('ide-serial-clear')?.addEventListener('click', () => {
+      ide.board?.clearSerialMonitor?.();
+      this.refreshArduinoIDE(true);
+    });
+    byId('ide-serial-toggle')?.addEventListener('click', () => {
+      const collapsed = ide.serialPanel.classList.toggle('collapsed');
+      byId('ide-serial-toggle').setAttribute('aria-expanded', String(!collapsed));
+    });
+    ide.code.addEventListener('input', () => {
+      if (ide.board) ide.board.sketchCode = ide.code.value;
+      this.renderArduinoCode();
+      this.setArduinoIDEStatus('Editing sketch · Verify to check syntax.', 'idle');
+    });
+    ide.code.addEventListener('scroll', () => this.syncArduinoEditorScroll());
+    ide.code.addEventListener('keydown', event => {
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        const start = ide.code.selectionStart, end = ide.code.selectionEnd;
+        ide.code.setRangeText('  ', start, end, 'end');
+        ide.code.dispatchEvent(new Event('input', { bubbles: true }));
+      } else if (event.key === 'Enter') {
+        const before = ide.code.value.slice(0, ide.code.selectionStart);
+        const currentLine = before.slice(before.lastIndexOf('\n') + 1);
+        const indent = (currentLine.match(/^\s*/) || [''])[0];
+        if (indent) {
+          event.preventDefault();
+          const start = ide.code.selectionStart, end = ide.code.selectionEnd;
+          ide.code.setRangeText(`\n${indent}`, start, end, 'end');
+          ide.code.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      } else if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (event.shiftKey) this.verifyArduinoSketch();
+        else this.uploadArduinoSketch();
+      }
+    });
+    ide.examples?.addEventListener('change', () => {
+      const examples = this.getArduinoExamples();
+      const source = examples[ide.examples.value];
+      if (!source) return;
+      ide.code.value = source;
+      if (ide.board) ide.board.sketchCode = source;
+      this.renderArduinoCode();
+      this.setArduinoIDEStatus(`${ide.examples.options[ide.examples.selectedIndex].text} example loaded · Upload to run.`, 'idle');
+      ide.code.focus();
+    });
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && ide.modal.getAttribute('aria-hidden') === 'false') this.closeArduinoIDE();
+    });
+
+    // The workbench selects on the first click; the following double-click opens
+    // the editor for the selected Arduino board (including a double-click on its MCU).
+    document.getElementById('workbench-canvas')?.addEventListener('dblclick', () => {
+      const selected = this.workbench.selection;
+      if (selected?.type === 'arduino-uno') this.openArduinoIDE(selected);
+    });
+  }
+
+  getArduinoExamples() {
+    return {
+      blink: `void setup() {\n  pinMode(13, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(13, HIGH);\n  delay(1000);\n  digitalWrite(13, LOW);\n  delay(1000);\n}`,
+      button: `const int buttonPin = 2;\nconst int ledPin = 13;\n\nvoid setup() {\n  pinMode(buttonPin, INPUT_PULLUP);\n  pinMode(ledPin, OUTPUT);\n}\n\nvoid loop() {\n  if (digitalRead(buttonPin) == LOW) {\n    digitalWrite(ledPin, HIGH);\n  } else {\n    digitalWrite(ledPin, LOW);\n  }\n}`,
+      potentiometer: `int sensorValue = 0;\n\nvoid setup() {\n  Serial.begin(9600);\n}\n\nvoid loop() {\n  sensorValue = analogRead(A0);\n  Serial.println(sensorValue);\n  delay(100);\n}`,
+      pwm: `const int ledPin = 9;\nint brightness = 0;\nint fadeAmount = 5;\n\nvoid setup() {\n  pinMode(ledPin, OUTPUT);\n}\n\nvoid loop() {\n  analogWrite(ledPin, brightness);\n  brightness += fadeAmount;\n  if (brightness <= 0 || brightness >= 255) {\n    fadeAmount = -fadeAmount;\n  }\n  delay(30);\n}`,
+      serial: `unsigned long counter = 0;\n\nvoid setup() {\n  Serial.begin(9600);\n  Serial.println("Hello from CircuitLab!");\n}\n\nvoid loop() {\n  Serial.print("Message number: ");\n  Serial.println(counter);\n  counter++;\n  delay(1000);\n}`,
+    };
+  }
+
+  openArduinoIDE(board) {
+    if (!board || board.type !== 'arduino-uno' || !this.ide?.modal) return;
+    this.ide.board = board;
+    const source = typeof board.sketchCode === 'string' ? board.sketchCode : this.getArduinoExamples().blink;
+    this.ide.code.value = source;
+    this.renderArduinoCode();
+    this.ide.serialPanel?.classList.remove('collapsed');
+    document.getElementById('ide-serial-toggle')?.setAttribute('aria-expanded', 'true');
+    this.ide.modal.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('arduino-ide-open');
+    this.ide.lastSerialRevision = -1;
+    this.refreshArduinoIDE(true);
+    const status = board.sketchRunning ? 'Sketch is running on the selected Arduino Uno.' : 'Ready · Edit your sketch, then Verify or Upload.';
+    this.setArduinoIDEStatus(status, board.sketchRunning ? 'success' : 'idle');
+    requestAnimationFrame(() => this.ide.code.focus());
+  }
+
+  closeArduinoIDE() {
+    if (!this.ide?.modal) return;
+    if (this.ide.board && this.ide.code) this.ide.board.sketchCode = this.ide.code.value;
+    this.ide.modal.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('arduino-ide-open');
+  }
+
+  setArduinoIDEStatus(message, state = 'idle') {
+    if (!this.ide?.status) return;
+    this.ide.status.dataset.state = state;
+    this.ide.statusMessage.textContent = message;
+  }
+
+  renderArduinoCode() {
+    const ide = this.ide;
+    if (!ide?.code || !ide.highlight || !ide.lineNumbers) return;
+    const source = ide.code.value;
+    const escapeHTML = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const tokenPattern = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#\s*[^\n]*|\b(?:void|int|long|float|double|bool|boolean|byte|char|short|unsigned|signed|const|volatile|return|if|else|for|while|break|continue)\b|\b(?:HIGH|LOW|OUTPUT|INPUT|INPUT_PULLUP|A0|A1|A2|A3|A4|A5|LED_BUILTIN|DEC|HEX)\b|\b(?:setup|loop|pinMode|digitalWrite|digitalRead|analogRead|analogWrite|delay|millis|micros|Serial|begin|print|println)\b|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)/g;
+    const chunks = [];
+    let cursor = 0, match;
+    while ((match = tokenPattern.exec(source))) {
+      chunks.push(escapeHTML(source.slice(cursor, match.index)));
+      const token = match[0];
+      let cls = 'tok-keyword';
+      if (token.startsWith('//') || token.startsWith('/*')) cls = 'tok-comment';
+      else if (token.startsWith('"') || token.startsWith("'")) cls = 'tok-string';
+      else if (token.startsWith('#')) cls = 'tok-preprocessor';
+      else if (/^\d/.test(token)) cls = 'tok-number';
+      else if (/^(HIGH|LOW|OUTPUT|INPUT|INPUT_PULLUP|A[0-5]|LED_BUILTIN|DEC|HEX)$/.test(token)) cls = 'tok-constant';
+      else if (/^(setup|loop|pinMode|digitalWrite|digitalRead|analogRead|analogWrite|delay|millis|micros|Serial|begin|print|println)$/.test(token)) cls = 'tok-function';
+      else if (/^(int|long|float|double|bool|boolean|byte|char|short|unsigned|signed)$/.test(token)) cls = 'tok-type';
+      chunks.push(`<span class="${cls}">${escapeHTML(token)}</span>`);
+      cursor = tokenPattern.lastIndex;
+    }
+    chunks.push(escapeHTML(source.slice(cursor)));
+    ide.highlight.innerHTML = chunks.join('') + (source.endsWith('\n') ? ' ' : '');
+    const lineCount = Math.max(1, source.split('\n').length);
+    ide.lineNumbers.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+    this.syncArduinoEditorScroll();
+  }
+
+  syncArduinoEditorScroll() {
+    const ide = this.ide;
+    if (!ide?.code || !ide.highlightPane || !ide.lineNumbers) return;
+    const transform = `translate(${-ide.code.scrollLeft}px, ${-ide.code.scrollTop}px)`;
+    ide.highlightPane.style.transform = transform;
+    ide.lineNumbers.scrollTop = ide.code.scrollTop;
+  }
+
+  verifyArduinoSketch() {
+    const board = this.ide?.board;
+    if (!board) return;
+    board.sketchCode = this.ide.code.value;
+    const result = board.verifySketch(board.sketchCode);
+    if (result.ok) this.setArduinoIDEStatus('✓ Verify successful · No syntax errors found.', 'success');
+    else this.setArduinoIDEStatus(`Syntax error on line ${result.line}: ${result.message}`, 'error');
+  }
+
+  uploadArduinoSketch() {
+    const board = this.ide?.board;
+    if (!board) return;
+    board.sketchCode = this.ide.code.value;
+    const result = board.uploadSketch(board.sketchCode);
+    if (result.ok) {
+      this.setArduinoIDEStatus('→ Upload complete · Sketch running on Arduino Uno.', 'success');
+      this.renderInspector(board);
+      this.refreshArduinoIDE(true);
+    } else {
+      this.setArduinoIDEStatus(`${result.line ? `Line ${result.line}: ` : ''}${result.message || 'Upload failed.'}`, 'error');
+    }
+  }
+
+  refreshArduinoIDE(force = false) {
+    const ide = this.ide;
+    if (!ide?.modal || ide.modal.getAttribute('aria-hidden') !== 'false' || !ide.board) return;
+    const board = ide.board;
+    const revision = Number(board._serialRevision) || 0;
+    if (!force && revision === ide.lastSerialRevision) return;
+    const output = board.serialOutput || '';
+    if (ide.serialOutput.textContent !== output) {
+      ide.serialOutput.textContent = output || 'Serial Monitor ready.';
+      ide.serialOutput.scrollTop = ide.serialOutput.scrollHeight;
+    }
+    ide.serialBaud.textContent = `${board.serialBaud || 9600} baud`;
+    ide.lastSerialRevision = revision;
+    if (board._sketchRunner?.error) {
+      const error = board._sketchRunner.error;
+      this.setArduinoIDEStatus(`Runtime error on line ${error.line}: ${error.message}`, 'error');
+    }
+  }
+
   onSelectionChange(sel) {
     this.deleteBtn.disabled = !sel;
     if (this.rotateBtn) this.rotateBtn.disabled = !(sel instanceof Component);
+    document.querySelectorAll('[data-proxy="btn-delete"]').forEach(b => { b.disabled = this.deleteBtn.disabled; });
+    document.querySelectorAll('[data-proxy="btn-rotate"]').forEach(b => { b.disabled = !(sel instanceof Component); });
+    this.inspectorEl.classList.toggle('has-selection', !!sel);
+    document.querySelector('.app').classList.toggle('has-inspector', !!sel);
     this.renderInspector(sel);
   }
 
@@ -474,6 +773,45 @@ export class App {
     sim.addWire(new Wire(res, 1, led, 0, [P(540, 300), P(600, 300)]));
     sim.addWire(new Wire(led, 1, bat, 0, [P(620, 340), P(80, 340), P(80, 120), P(120, 120)]));
     wb.select(sw);
+    this.showLoadedCircuit();
+  }
+
+  loadArduinoDemo() {
+    const wb = this.workbench, sim = this.simulator;
+    wb.clearAll();
+    wb.resetView();
+    const board = sim.addComponent(createComponent('arduino-uno', 0, 0));
+    board.usbPlugged = true;
+    board.blinkEnabled = true;
+    board.resetMCU();
+    wb.select(board);
+    wb.fitView();
+    this.showLoadedCircuit();
+    this.toast('Arduino Uno powered by USB · D13 Blink is running');
+  }
+
+  loadBlastDemo() {
+    const wb = this.workbench, sim = this.simulator;
+    wb.clearAll();
+    const bat = sim.addComponent(new Battery(120, 440));
+    // Three branches, smallest to biggest; each capacitor is rated 6.3 V but fed 9 V.
+    const rows = [
+      new CeramicCapacitor(520, 120, 0.1),
+      new Capacitor(520, 300, 47),
+      new Capacitor(520, 500, 1000),
+    ];
+    rows.forEach((cap, i) => {
+      const y = cap.y + 80;
+      cap.ratedVoltage = 6.3;
+      const sw = sim.addComponent(new Switch(300, cap.y - 20));
+      sw.label = ['SMALL', 'MEDIUM', 'BIG'][i];
+      sim.addComponent(cap);
+      sim.addWire(new Wire(bat, 1, sw, 0, [{ x: 200, y: 360 }, { x: 200, y: sw.y }], '#e11d48'));
+      sim.addWire(new Wire(sw, 1, cap, 0, [{ x: 420, y: sw.y }, { x: 420, y }, { x: cap.terminalPos(0).x, y }], '#2563eb'));
+      sim.addWire(new Wire(cap, 1, bat, 0, [{ x: 600, y }, { x: 600, y: 620 }, { x: 60, y: 620 }, { x: 60, y: 360 }], '#475569'));
+    });
+    this.showLoadedCircuit();
+    this.toast('Tap a switch: SMALL, MEDIUM or BIG');
   }
 
   loadMotorDemo() {
@@ -493,6 +831,7 @@ export class App {
     sim.addWire(new Wire(sw, 1, motor, 0, [P(600, 100), P(600, 166)]));
     sim.addWire(new Wire(motor, 1, bat, 0, [P(600, 194), P(600, 300), P(80, 300), P(80, 100), P(120, 100)]));
     wb.select(motor);
+    this.showLoadedCircuit();
   }
 
   load555Demo() {
@@ -530,6 +869,7 @@ export class App {
     sim.addWire(new Wire(rLed, 0, led, 0, [P(140, 140), P(200, 120)]));
     sim.addWire(new Wire(led, 1, timer, 0, [P(220, 190)]));
     wb.select(timer);
+    this.showLoadedCircuit();
   }
 
   /* ---------- Digital calculator demo: 74LS83 ALU + CD4511 ---------- */
@@ -682,13 +1022,7 @@ export class App {
         [resistorStub, pt(laneX, resistorStub.y), pt(laneX, targetY), displayStub], '#f59e0b');
     }
 
-    // Center the complete circuit at a useful zoom on the infinite canvas.
-    wb.resetView();
-    const zoom = Math.max(0.25, Math.min(0.62, wb.width / 3000, wb.height / 2100));
-    wb.zoom = zoom;
-    wb.panX = wb.width / 2 - 1450 * zoom;
-    wb.panY = wb.height / 2 - 930 * zoom;
-    wb.onViewChange(wb.zoom);
+    this.showLoadedCircuit();
     wb.select(alu);
   }
 
@@ -883,15 +1217,7 @@ export class App {
           pt(pair.groundLane, 1390), pt(180, 1390), pt(180, 1400), stub(battery, 0)], '#475569');
     }
 
-    // Center the wide keypad/display assembly on the infinite canvas.
-    wb.resetView();
-    const worldCenterX = 1900;
-    const worldCenterY = 820;
-    const zoom = Math.max(0.25, Math.min(0.34, wb.width / 3900, wb.height / 1900));
-    wb.zoom = zoom;
-    wb.panX = wb.width / 2 - worldCenterX * zoom;
-    wb.panY = wb.height / 2 - worldCenterY * zoom;
-    wb.onViewChange(wb.zoom);
+    this.showLoadedCircuit();
     wb.select(calc);
   }
 
@@ -912,6 +1238,15 @@ export class App {
     chip.className = 'inspector-chip';
     chip.textContent = sel.displayName;
     root.appendChild(chip);
+
+    if (sel.type === 'arduino-uno') {
+      const ideButton = document.createElement('button');
+      ideButton.type = 'button';
+      ideButton.className = 'btn btn-primary btn-small arduino-ide-open-button';
+      ideButton.textContent = '</> Code Editor';
+      ideButton.addEventListener('click', () => this.openArduinoIDE(sel));
+      root.appendChild(ideButton);
+    }
 
     for (const prop of sel.getProperties()) {
       if (prop.type === 'button') {

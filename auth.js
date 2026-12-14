@@ -73,7 +73,10 @@
     }
     .auth-submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
-    .auth-toolbar-bar { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+    .auth-toolbar-bar { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-left: auto; }
+    .auth-toolbar-bar:empty { display: none; }
+    @media (min-width: 961px) and (max-width: 1500px) { .toolbar .status-pill { margin-left: 0; } }
+    .user-chip { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .user-chip {
       font-size: 12px; font-weight: 700; color: #1e293b;
       background: #f1f5f9; border: 1px solid #cbd5e1; padding: 6px 11px; border-radius: 8px;
@@ -84,6 +87,12 @@
     }
     .btn-logout-edge { background: #fef2f2 !important; border-color: #fca5a5 !important; color: #dc2626 !important; }
     .btn-logout-edge:hover { background: #dc2626 !important; color: #ffffff !important; }
+    @media (max-width: 960px), (max-height: 520px) {
+      .auth-toolbar-bar { order: 4; gap: 6px; margin-left: 0; }
+      .user-chip { display: none; }
+      .auth-toolbar-bar .btn { min-height: 34px; padding-inline: 10px; white-space: nowrap; }
+      .brand-text { display: none; }
+    }
   `;
   document.head.appendChild(style);
 
@@ -119,6 +128,8 @@
     </div>
   `;
   document.body.insertAdjacentHTML('beforeend', gateHtml);
+
+  const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   let mode = 'login';
   const gate = document.getElementById('auth-gate');
@@ -165,8 +176,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, email, password })
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.token) {
         errEl.textContent = data.error || 'Authentication failed';
         submitBtn.disabled = false;
         submitBtn.textContent = prevText;
@@ -190,7 +201,9 @@
       bar = document.createElement('div');
       bar.id = 'auth-toolbar-bar';
       bar.className = 'auth-toolbar-bar';
-      toolbar.appendChild(bar);
+      const rightToggle = document.getElementById('toggle-right-sidebar');
+      if (rightToggle && rightToggle.parentNode === toolbar) toolbar.insertBefore(bar, rightToggle);
+      else toolbar.appendChild(bar);
     }
 
     const token = localStorage.getItem('circuitlab_token');
@@ -216,7 +229,7 @@
 
       if (bar) {
         bar.innerHTML = `
-          <span class="user-chip">👤 ${user.username}</span>
+          <span class="user-chip">👤 ${esc(user.username)}</span>
           ${user.role === 'admin' ? `<a href="admin.html" class="btn btn-small btn-admin-link">👑 Admin</a>` : ''}
           <button type="button" class="btn btn-small btn-logout-edge" id="btn-logout">Logout</button>
         `;
@@ -232,5 +245,6 @@
     }
   }
 
-  window.addEventListener('DOMContentLoaded', syncAuthState);
+  if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', syncAuthState);
+  else syncAuthState();
 })();
