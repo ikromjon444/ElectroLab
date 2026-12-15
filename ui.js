@@ -28,6 +28,7 @@ const STORE_CATEGORIES = [
       { type: 'switch', title: 'Toggle Switch', sub: 'SPST latching metal lever' },
       { type: 'pushbutton', title: 'Labeled Tactile Push Button', sub: 'Editable keycap label + keyboard shortcut' },
       { type: 'spdt', title: 'SPDT Slide Switch', sub: 'Single-pole double-throw' },
+      { type: 'hv-generator', title: 'HV-Style Generator · MNA Demo', sub: 'Up to 6 / 12 / 24 V DC · 1 mA limit · simulated spark effect' },
     ],
   },
   {
@@ -1249,6 +1250,16 @@ export class App {
     }
 
     for (const prop of sel.getProperties()) {
+      if (prop.type === 'info') {
+        const note = document.createElement('span');
+        note.className = 'inspector-note';
+        note.textContent = prop.text || '';
+        note.style.fontSize = '11px';
+        note.style.lineHeight = '1.4';
+        note.style.opacity = '0.78';
+        root.appendChild(note);
+        continue;
+      }
       if (prop.type === 'button') {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1293,7 +1304,10 @@ export class App {
           select.appendChild(opt);
         }
         select.value = sel[prop.key];
-        select.addEventListener('change', () => { sel[prop.key] = select.value; });
+        select.addEventListener('change', () => {
+          sel[prop.key] = select.value;
+          if (prop.rerender) this.renderInspector(sel);   // e.g. tier change resets the Gap slider
+        });
         label.appendChild(select);
       } else if (prop.type === 'text') {
         const input = document.createElement('input');

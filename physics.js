@@ -49,7 +49,7 @@ const NONLINEAR_TYPES = new Set([
   'diode', 'zener',
   'npn', '2n2222', 'pnp',
   'mosfet', 'pmosfet',
-  'lm358', '74hc00', 'cd4511', '74ls83', 'calc-mcu', 'arduino-uno',
+  'lm358', '74hc00', 'cd4511', '74ls83', 'calc-mcu', 'arduino-uno', 'hv-generator',
 ]);
 
 function smoothForwardPart(x, width) {

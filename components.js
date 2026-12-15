@@ -3073,6 +3073,365 @@ class Heatsink extends Component {
   }
 }
 
+/* ------------------------------------------------------------------------
+   HV arc generator module: MNA input load + built-in flexible HV leads.
+   The two red output leads belong to the component (not wires); only IN+/IN-
+   are wireable terminals. Tip separation is `props.gapMm`.
+   ------------------------------------------------------------------------ */
+const HV_TIERS = {
+  // Legacy keys are retained so previously saved CircuitLab files still load.
+  '400kV': {
+    label: '6 V · 1 mA', vMin: 3, nominalInput: 5, vMax: 6.5, vBurn: 7.5,
+    outputVoltage: 6, outputCurrentLimit: 0.001, efficiency: 0.78,
+    defaultGap: 12, maxGap: 25, limit: 8,
+    level: 0.35, color: '167,139,250', core: '245,243,255', branches: 1, width: 1.4, rise: 3,
+  },
+  '1000kV': {
+    label: '12 V · 1 mA', vMin: 6, nominalInput: 10, vMax: 12.5, vBurn: 14,
+    outputVoltage: 12, outputCurrentLimit: 0.001, efficiency: 0.8,
+    defaultGap: 30, maxGap: 55, limit: 10,
+    level: 0.65, color: '192,132,252', core: '250,245,255', branches: 2, width: 2, rise: 7,
+  },
+  '2000kV': {
+    label: '24 V · 1 mA', vMin: 12, nominalInput: 20, vMax: 24.5, vBurn: 27,
+    outputVoltage: 24, outputCurrentLimit: 0.001, efficiency: 0.82,
+    defaultGap: 55, maxGap: 95, limit: 6,
+    level: 1, color: '99,120,255', core: '224,236,255', branches: 3, width: 2.6, rise: 11,
+  },
+};
+const HV_CX = 95, HV_TIP_Y = -40, HV_PIN_TOP = -49;
+
+class HVGenerator extends Component {
+  constructor(x, y) {
+    super('hv-generator', x, y);
+    this.props = { tier: '400kV', gapMm: HV_TIERS['400kV'].defaultGap };
+    this.mode = 'low';
+    this.arcing = false;             // visual spark only; not an air-breakdown calculation
+    this.overdrive = false;
+    this.overBurn = false;
+    this.burnt = false;
+    this.fault = null;
+    this.arcTime = 0;
+    this.heat = 0;
+    this.smoulder = 0;
+    this.vInput = 0;
+    this.iInput = 0;
+    this.vOutput = 0;
+    this.iOutput = 0;
+    this.outputPowerW = 0;
+    this.stampInputG = GMIN;
+    this.stampOutputG = GMIN;
+    this.stampOutputVoltage = 0;
+    this.terminals = [
+      { x: -60, y: -20, dx: -1, dy: 0, label: 'IN+' },
+      { x: -60, y: 20, dx: -1, dy: 0, label: 'IN−' },
+      { x: 0, y: HV_TIP_Y, dx: -1, dy: 0, label: 'OUT+' },
+      { x: 0, y: HV_TIP_Y, dx: 1, dy: 0, label: 'OUT−' },
+    ];
+    this.updateBounds();
+  }
+
+  get displayName() { return `HV-style Generator · ${this.spec.outputVoltage} V`; }
+  get spec() { return HV_TIERS[this.props.tier] || HV_TIERS['400kV']; }
+  get tier() { return this.props.tier; }
+  set tier(v) {
+    if (!HV_TIERS[v] || v === this.props.tier) return;
+    this.props.tier = v;
+    this.gapMm = HV_TIERS[v].defaultGap;
+    this.arcTime = 0;
+    this.heat = 0;
+  }
+  get gapMm() { return this.props.gapMm; }
+  set gapMm(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return;
+    this.props.gapMm = clamp(Math.round(n), 1, 100);
+    this.updateBounds();
+  }
+  get tipSep() { return Math.max(5, this.props.gapMm); }
+  tipLocal(i) { return { x: HV_CX + (i ? 1 : -1) * this.tipSep / 2, y: HV_PIN_TOP }; }
+  localToWorld(x, y) {
+    const p = this.rotateVector(x, y);
+    return { x: this.x + p.x, y: this.y + p.y };
+  }
+  updateBounds() {
+    this.bounds = { x0: -54, y0: -64, x1: Math.max(78, HV_CX + this.tipSep / 2 + 16), y1: 40 };
+    if (this.terminals?.length >= 4) {
+      const plus = this.tipLocal(0), minus = this.tipLocal(1);
+      Object.assign(this.terminals[2], plus, { y: HV_TIP_Y, dx: -1, dy: 0, label: 'OUT+' });
+      Object.assign(this.terminals[3], minus, { y: HV_TIP_Y, dx: 1, dy: 0, label: 'OUT−' });
+    }
+  }
+
+  getProperties() {
+    return [
+      { key: 'tier', label: 'Output profile', type: 'select', rerender: true,
+        options: Object.entries(HV_TIERS).map(([value, s]) => ({ value, label: s.label })) },
+      { key: 'gapMm', label: 'Spark gap (visual)', type: 'range', unit: ' mm', min: 1, max: 100, step: 1 },
+      { type: 'info', text: 'Averaged MNA demo: output is capped at 24 V / 1 mA. Spark artwork is visual-only, not real air breakdown.' },
+      { type: 'button', label: 'Replace', action: c => c.replace() },
+    ];
+  }
+  serializeProps() { return { tier: this.props.tier, gapMm: this.props.gapMm }; }
+  deserializeProps(d) {
+    if (HV_TIERS[d.tier]) this.props.tier = d.tier;
+    if (d.gapMm !== undefined) this.gapMm = d.gapMm;
+    else this.updateBounds();
+  }
+
+  getReadout() {
+    const t = this.spec;
+    let status;
+    if (this.burnt) status = `BURNED OUT (${this.fault || 'fault'}) · press Replace`;
+    else if (this.mode === 'reverse') status = 'Reverse input polarity · output disabled';
+    else if (this.mode === 'low') status = `Input below ${formatVolts(t.vMin)} · output idle`;
+    else if (this.arcing) status = `SIMULATED SPARK (visual only) · heat ${Math.round(this.heat * 100)}%`;
+    else status = 'Output active · visual gap open';
+    return `IN ${formatVolts(this.vInput)} / ${formatAmps(this.iInput)} · OUT ${formatVolts(this.vOutput)} / ${formatAmps(this.iOutput)} · limit ${formatAmps(t.outputCurrentLimit)} · ${status}`;
+  }
+
+  outputSetpoint(vin) {
+    const t = this.spec;
+    if (this.burnt || vin < t.vMin || vin <= 0) return 0;
+    return clamp(vin * (t.outputVoltage / t.nominalInput), 0, t.outputVoltage);
+  }
+
+  // Average-value converter equivalent. Output is a current-limited Thevenin source
+  // coupled to the input by a controlled MNA current source. Input power follows
+  // the previous solved output load, avoiding a fixed-resistance fake output.
+  stamp(mna, guess) {
+    const [inP, inN, outP, outN] = this.nodes;
+    if (this.burnt) {
+      mna.conductance(inP, inN, GMIN);
+      mna.conductance(outP, outN, GMIN);
+      this.stampInputG = this.stampOutputG = GMIN;
+      this.stampOutputVoltage = 0;
+      return;
+    }
+
+    const t = this.spec;
+    const vin = guess[inP] - guess[inN];
+    const active = vin >= t.vMin;
+    const ratio = t.outputVoltage / t.nominalInput;
+    const rawSetpoint = active ? vin * ratio : 0;
+    const setpoint = clamp(rawSetpoint, 0, t.outputVoltage);
+    const rOut = t.outputVoltage / t.outputCurrentLimit;
+    const gOut = 1 / rOut;
+
+    const pin = active ? Math.max(0.001, this.outputPowerW / t.efficiency) : 0;
+    const gIn = active ? pin / Math.max(vin * vin, 0.25) : GMIN;
+    this.stampInputG = Math.max(GMIN, Math.min(gIn, 1 / 100));
+    this.stampOutputG = active ? gOut : GMIN;
+    this.stampOutputVoltage = setpoint;
+
+    mna.conductance(inP, inN, this.stampInputG);
+    mna.conductance(outP, outN, this.stampOutputG);
+    if (active && rawSetpoint < t.outputVoltage) {
+      mna.controlledCurrent(outP, outN, [{ p: inP, n: inN, g: -gOut * ratio }], 0);
+    } else if (active) {
+      mna.inject(outP, gOut * t.outputVoltage);
+      mna.inject(outN, -gOut * t.outputVoltage);
+    }
+  }
+
+  readResult(v, inject) {
+    const [inP, inN, outP, outN] = this.nodes;
+    const t = this.spec;
+    const vin = v[inP] - v[inN];
+    const vout = v[outP] - v[outN];
+    const vset = this.outputSetpoint(vin);
+    const iIn = vin * this.stampInputG;
+    const iOutBranch = (vout - vset) * this.stampOutputG;
+    const iOut = -iOutBranch;
+
+    this.vInput = this.vDrop = vin;
+    this.iInput = this.iFlow = iIn;
+    this.vOutput = vout;
+    this.iOutput = iOut;
+    this.outputPowerW = Math.max(0, vset * iOut); // includes internal output-resistance loss
+
+    inject(0, -iIn); inject(1, iIn);
+    inject(2, -iOutBranch); inject(3, iOutBranch);
+
+    if (this.burnt) this.mode = 'burnt';
+    else if (vin < -0.5) this.mode = 'reverse';
+    else if (vin >= t.vMin - (this.mode === 'run' ? 0.35 : 0)) this.mode = 'run';
+    else this.mode = 'low';
+    this.arcing = this.mode === 'run' && this.gapMm <= t.maxGap && vset >= t.outputVoltage * 0.55;
+    this.overdrive = vin > t.vMax;
+    this.overBurn = !this.burnt && vin > t.vBurn;
+  }
+
+  arcCenter() {
+    const a = this.tipLocal(0), b = this.tipLocal(1);
+    return this.localToWorld((a.x + b.x) / 2, HV_TIP_Y - this.spec.rise * 0.6);
+  }
+  smokePuff(strength) {
+    const p = this.localToWorld(HV_CX, -56);
+    fx.smoke(p.x, p.y, { size: 4 + 5 * strength, dark: 0.2 + 0.5 * strength, spread: 14, rise: 40 + 40 * strength });
+  }
+  burn(reason) {
+    this.burnt = true; this.fault = reason; this.arcing = false; this.mode = 'burnt';
+    this.outputPowerW = 0;
+    this.smoulder = 4;
+    fx.sound.pop(0.45);
+    const c = this.arcCenter();
+    for (let i = 0; i < 14; i++) this.smokePuff(1);
+    for (let i = 0; i < 18; i++) fx.spark(c.x, c.y, 220);
+  }
+  replace() {
+    this.burnt = false; this.fault = null; this.arcTime = 0; this.heat = 0;
+    this.smoulder = 0; this.mode = 'low'; this.arcing = false;
+    this.outputPowerW = 0; this.vInput = this.iInput = this.vOutput = this.iOutput = 0;
+  }
+  update(dt) {
+    const t = this.spec;
+    if (this.burnt) {
+      if (this.smoulder > 0) { this.smoulder -= dt; if (Math.random() < dt * 8) this.smokePuff(0.6); }
+      return;
+    }
+    if (this.overBurn) { this.burn('input over-voltage'); return; }
+    this.arcTime = clamp(this.arcTime + dt * (this.arcing ? (this.overdrive ? 1.8 : 1) : -0.6), 0, t.limit);
+    this.heat = this.arcTime / t.limit;
+    if (this.heat >= 1) { this.burn('thermal overload'); return; }
+
+    if (this.arcing) {
+      const c = this.arcCenter();
+      fx.sound.crackle(t.level);
+      if (Math.random() < dt * (6 + 14 * t.level)) fx.spark(c.x, c.y, 80 + 120 * t.level);
+      if (Math.random() < dt * (5 + 12 * t.level)) fx.heat(c.x, c.y - 4, { size: 4 + 4 * t.level, rise: 50 + 40 * t.level });
+    }
+    if (this.heat > 0.12 && Math.random() < dt * (4 + 26 * this.heat)) {
+      const p = this.localToWorld(-9, -38);
+      fx.heat(p.x, p.y, { size: 6, spread: 8 });
+    }
+    if (this.heat > 0.55 && Math.random() < dt * (6 + 50 * (this.heat - 0.55))) this.smokePuff(this.heat);
+  }
+
+  drawArc(ctx, ax, bx, y0) {
+    const t = this.spec, span = bx - ax, rnd = () => Math.random() * 2 - 1;
+    ctx.save();
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    const rad = 16 + span * 0.5 + t.width * 5;
+    const glow = ctx.createRadialGradient((ax + bx) / 2, y0 - t.rise * 0.6, 2, (ax + bx) / 2, y0 - t.rise * 0.6, rad);
+    glow.addColorStop(0, `rgba(${t.color},0.38)`); glow.addColorStop(1, `rgba(${t.color},0)`);
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc((ax + bx) / 2, y0 - t.rise * 0.6, rad, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 0.7 + 0.3 * Math.random();
+    for (let b = 0; b < t.branches; b++) {
+      const bow = t.rise * (1 + 0.5 * b), amp = 2.5 + span * 0.05 + b * 1.5;
+      const n = Math.max(6, Math.round(span / 5) + 6);
+      ctx.beginPath();
+      for (let k = 0; k <= n; k++) {
+        const u = k / n, env = Math.sin(Math.PI * u), edge = k > 0 && k < n;
+        const x = ax + span * u + (edge ? rnd() * 2 : 0);
+        const y = y0 - env * bow + (edge ? rnd() * amp * env : 0);
+        if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      for (const [w, c] of [[t.width * 4, `rgba(${t.color},0.16)`], [t.width * 1.8, `rgba(${t.color},0.6)`], [t.width * 0.7, `rgba(${t.core},0.95)`]]) {
+        ctx.lineWidth = w; ctx.strokeStyle = c; ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawBody(ctx) {
+    const t = this.spec, half = this.tipSep / 2;
+    const tipX = [HV_CX - half, HV_CX + half], roots = [-8, 8];
+
+    // Input cable lugs.
+    drawLead(ctx, -60, -20, -46, -20);
+    drawLead(ctx, -60, 20, -46, 20);
+    for (const [y, color] of [[-20, '#dc2626'], [20, '#16a34a']]) {
+      roundRect(ctx, -58, y - 3, 14, 6, 3); ctx.fillStyle = color; ctx.fill();
+    }
+    drawText(ctx, 'IN+', -52, -31, '#fca5a5', 8, 800);
+    drawText(ctx, 'IN−', -52, 31, '#86efac', 8, 800);
+
+    // Extruded lower shell and raised enclosure: Canvas pseudo-3D shading.
+    ctx.save();
+    ctx.shadowColor = 'rgba(2,6,23,.48)'; ctx.shadowBlur = 14; ctx.shadowOffsetY = 6;
+    roundRect(ctx, -50, -31, 84, 70, 10);
+    const shell = ctx.createLinearGradient(-50, -31, 34, 39);
+    shell.addColorStop(0, '#475569'); shell.addColorStop(0.42, '#111827'); shell.addColorStop(1, '#020617');
+    ctx.fillStyle = shell; ctx.fill(); ctx.restore();
+    roundRect(ctx, -48, -36, 80, 68, 9);
+    const body = ctx.createLinearGradient(-48, -36, 32, 32);
+    body.addColorStop(0, '#334155'); body.addColorStop(0.18, '#172033');
+    body.addColorStop(0.58, '#080d17'); body.addColorStop(1, '#02040a');
+    ctx.fillStyle = body; ctx.fill();
+    ctx.lineWidth = 1.2; ctx.strokeStyle = this.heat > 0.3 ? `rgba(239,68,68,${this.heat})` : '#64748b'; ctx.stroke();
+
+    // Brushed-metal inset panel and subtle extrusion highlight.
+    roundRect(ctx, -44, -31, 72, 58, 6);
+    const panel = ctx.createLinearGradient(-44, -31, 28, 27);
+    panel.addColorStop(0, 'rgba(148,163,184,.22)'); panel.addColorStop(0.45, 'rgba(15,23,42,.08)');
+    panel.addColorStop(1, 'rgba(0,0,0,.28)');
+    ctx.fillStyle = panel; ctx.fill();
+    ctx.strokeStyle = 'rgba(203,213,225,.18)'; ctx.lineWidth = 0.8; ctx.stroke();
+
+    // Four recessed case screws.
+    for (const [x, y] of [[-40, -27], [24, -27], [-40, 23], [24, 23]]) {
+      ctx.beginPath(); ctx.arc(x, y, 3.1, 0, Math.PI * 2);
+      ctx.fillStyle = '#020617'; ctx.fill(); ctx.lineWidth = 1; ctx.strokeStyle = '#94a3b8'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x - 1.7, y + 1.3); ctx.lineTo(x + 1.7, y - 1.3);
+      ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 0.8; ctx.stroke();
+    }
+
+    drawText(ctx, 'HV-STYLE MODULE', -8, -12, '#e2e8f0', 8.5, 800);
+    drawText(ctx, `${t.outputVoltage} V`, -8, 4, `rgb(${t.color})`, 16, 900);
+    drawText(ctx, 'MNA · 1 mA CURRENT LIMIT', -8, 19, '#cbd5e1', 6.3, 700);
+
+    // Status LED with a soft lens highlight.
+    const ledColor = { run: '#4ade80', low: '#facc15', reverse: '#ef4444', burnt: '#7f1d1d' }[this.mode] || '#facc15';
+    ctx.save(); ctx.shadowColor = ledColor; ctx.shadowBlur = this.mode === 'run' ? 9 : 2;
+    ctx.beginPath(); ctx.arc(-32, -16, 3.5, 0, Math.PI * 2); ctx.fillStyle = ledColor; ctx.fill();
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(-32, -16, 3.5, 0, Math.PI * 2); ctx.lineWidth = 0.8; ctx.strokeStyle = '#cbd5e1'; ctx.stroke();
+
+    if (this.heat > 0.1 && !this.burnt) {
+      const g = ctx.createRadialGradient(-8, 0, 4, -8, 0, 48);
+      g.addColorStop(0, `rgba(239,68,68,${0.3 * this.heat})`); g.addColorStop(1, 'rgba(239,68,68,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(-8, 0, 48, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Layered silicone output leads and machined electrode tips.
+    for (let i = 0; i < 2; i++) {
+      roundRect(ctx, 28, roots[i] - 6, 10, 12, 3);
+      ctx.fillStyle = '#020617'; ctx.fill();
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 2;
+      ctx.beginPath(); ctx.moveTo(34, roots[i]);
+      ctx.bezierCurveTo(68, roots[i], tipX[i], HV_TIP_Y + 34, tipX[i], HV_TIP_Y);
+      ctx.lineWidth = 8; ctx.strokeStyle = '#450a0a'; ctx.stroke();
+      ctx.restore();
+      ctx.beginPath(); ctx.moveTo(34, roots[i]);
+      ctx.bezierCurveTo(68, roots[i], tipX[i], HV_TIP_Y + 34, tipX[i], HV_TIP_Y);
+      ctx.lineWidth = 5.5; ctx.strokeStyle = '#b91c1c'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(34, roots[i] - 1.1);
+      ctx.bezierCurveTo(68, roots[i] - 1.1, tipX[i] - 1.1, HV_TIP_Y + 34, tipX[i] - 1.1, HV_TIP_Y);
+      ctx.lineWidth = 1.1; ctx.strokeStyle = 'rgba(254,202,202,.65)'; ctx.stroke();
+
+      roundRect(ctx, tipX[i] - 2.4, HV_PIN_TOP - 1, 4.8, 14, 1.7);
+      ctx.fillStyle = metalGradient(ctx, tipX[i] - 2.4, HV_PIN_TOP, tipX[i] + 2.4, HV_TIP_Y);
+      ctx.fill(); ctx.lineWidth = 0.8; ctx.strokeStyle = '#475569'; ctx.stroke();
+      ctx.beginPath(); ctx.arc(tipX[i], HV_TIP_Y, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#e2e8f0'; ctx.fill(); ctx.strokeStyle = '#64748b'; ctx.stroke();
+    }
+    drawText(ctx, 'OUT+', tipX[0], -62, '#fca5a5', 7, 800);
+    drawText(ctx, 'OUT−', tipX[1], -62, '#fca5a5', 7, 800);
+
+    if (this.burnt) {
+      const soot = ctx.createRadialGradient(-8, 0, 4, -8, 0, 70);
+      soot.addColorStop(0, 'rgba(15,23,42,.65)'); soot.addColorStop(1, 'rgba(15,23,42,0)');
+      ctx.fillStyle = soot; ctx.beginPath(); ctx.arc(-8, 0, 70, 0, Math.PI * 2); ctx.fill();
+      drawText(ctx, 'BURNT OUT', -8, -23, '#fca5a5', 8, 800);
+    } else if (this.arcing) {
+      this.drawArc(ctx, tipX[0], tipX[1], HV_TIP_Y);
+    }
+  }
+}
+
 const ArduinoUno = createArduinoUnoClass(Component);
 
 const COMPONENT_REGISTRY = {
@@ -3082,6 +3441,7 @@ const COMPONENT_REGISTRY = {
   switch: Switch,
   pushbutton: PushButton,
   spdt: SPDTSwitch,
+  'hv-generator': HVGenerator,
   // Passives
   resistor: Resistor,
   'resistor-22': Resistor,
@@ -3185,7 +3545,7 @@ function createComponent(type, x, y) {
 }
 
 export {
-  Component, Battery, DCPowerSupply, Switch, PushButton, SPDTSwitch,
+  Component, Battery, DCPowerSupply, Switch, PushButton, SPDTSwitch, HVGenerator,
   Resistor, Potentiometer, Capacitor, CeramicCapacitor, Inductor,
   LED, RGBLED, Diode, ZenerDiode,
   NPNTransistor, NPN2N2222, PNPTransistor, NChannelMOSFET, PChannelMOSFET,

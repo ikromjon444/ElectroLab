@@ -97,6 +97,16 @@ class Sound {
     }
   }
 
+  /** Throttled high-voltage arc crackle. level: 0 (weak) … 1 (strong); call every frame while arcing. */
+  crackle(level = 0.5) {
+    if (!this.ctx) return;
+    const now = performance.now();
+    if (now - (this.lastCrackle || 0) < 95 - 55 * level) return;
+    this.lastCrackle = now;
+    this.burst({ type: 'highpass', freq: rand(2500, 7500), gain: rand(0.25, 0.55) * (0.6 + level), time: rand(0.012, 0.04) });
+    if (Math.random() < 0.55) this.burst({ type: 'bandpass', freq: rand(300, 1200), gain: 0.1 + rand(0.1, 0.3) * level, time: rand(0.02, 0.05) });
+  }
+
   /** A brief synthesized pop when the simulated MCU latches into a failed state. */
   pop(size = 0.3) {
     if (!this.ctx) return;
@@ -165,6 +175,12 @@ class Effects {
       r: size * rand(0.7, 1.3), grow: size * 1.8, life: rand(1.2, 2.6), color: `${shade},${shade},${shade + 6}` });
   }
 
+  /** Faint warm haze that drifts upward from hot parts. */
+  heat(x, y, { size = 5, spread = 6, rise = 55 } = {}) {
+    this.add({ kind: 'smoke', alpha: 0.1, x: x + rand(-4, 4), y, vx: rand(-spread, spread), vy: -rand(rise * 0.6, rise),
+      r: size * rand(0.8, 1.3), grow: size * 1.2, life: rand(0.7, 1.3), color: '251,191,120' });
+  }
+
   spark(x, y, speed) {
     const a = rand(0, Math.PI * 2), v = rand(speed * 0.3, speed);
     this.add({ kind: 'spark', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - speed * 0.25,
@@ -218,7 +234,7 @@ class Effects {
       ctx.globalAlpha = 1;
       if (p.kind === 'smoke') {
         const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
-        g.addColorStop(0, `rgba(${p.color},${0.6 * a})`);
+        g.addColorStop(0, `rgba(${p.color},${(p.alpha ?? 0.6) * a})`);
         g.addColorStop(1, `rgba(${p.color},0)`);
         ctx.fillStyle = g;
         ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
