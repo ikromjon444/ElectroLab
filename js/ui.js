@@ -8,6 +8,7 @@ import {
 import { Wire } from './wire.js';
 import { fx } from './fx.js';
 import { Simulator } from './physics.js';
+import { SKETCH_EXAMPLES } from './arduino.js';
 
 const STORAGE_KEY = 'circuitlab_saved_circuits_v2';
 
@@ -16,7 +17,7 @@ const STORE_CATEGORIES = [
     id: 'microcontrollers',
     title: 'Microcontrollers & Arduino',
     items: [
-      { type: 'arduino-uno', title: 'Arduino Uno R3 · ATmega328P', sub: '31 wireable pins · C++ Sketch Editor · USB/VIN power' },
+      { type: 'arduino-uno', title: 'Arduino Uno R3 · ATmega328P', sub: '31 wireable pins · USB/VIN power · C++ sketch editor + Serial Monitor' },
     ],
   },
   {
@@ -110,6 +111,245 @@ const STORE_CATEGORIES = [
   },
 ];
 
+/* ===================== Arduino IDE modal (code editor + Serial Monitor) ===================== */
+const IDE_WORDS = {
+  k: new Set(['void', 'int', 'float', 'double', 'bool', 'boolean', 'long', 'short', 'char', 'byte', 'unsigned', 'signed',
+    'const', 'static', 'volatile', 'if', 'else', 'for', 'while', 'do', 'break', 'continue', 'return']),
+  f: new Set(['setup', 'loop', 'pinMode', 'digitalWrite', 'digitalRead', 'analogRead', 'analogWrite', 'delay',
+    'delayMicroseconds', 'millis', 'micros', 'map', 'constrain', 'min', 'max', 'abs', 'sqrt', 'pow', 'random',
+    'randomSeed', 'begin', 'print', 'println']),
+  v: new Set(['HIGH', 'LOW', 'OUTPUT', 'INPUT', 'INPUT_PULLUP', 'LED_BUILTIN', 'true', 'false', 'PI', 'Serial',
+    'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'DEC', 'HEX', 'BIN', 'OCT']),
+};
+const escapeHtml = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function highlightCpp(source) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)|(^[ \t]*#[^\n]*)|(\b[0-9][\w.]*)|([A-Za-z_]\w*)/gm;
+  let out = '', last = 0, m;
+  while ((m = re.exec(source))) {
+    out += escapeHtml(source.slice(last, m.index));
+    const [text, comment, string, directive, number, word] = m;
+    const cls = comment ? 'c' : string ? 's' : directive ? 'p' : number ? 'n'
+      : IDE_WORDS.k.has(word) ? 'k' : IDE_WORDS.f.has(word) ? 'f' : IDE_WORDS.v.has(word) ? 'v' : '';
+    out += cls ? `<span class="ide-t-${cls}">${escapeHtml(text)}</span>` : escapeHtml(text);
+    last = m.index + text.length;
+    if (!text.length) re.lastIndex++;
+  }
+  return `${out}${escapeHtml(source.slice(last))}\n`; // trailing newline keeps the last line's height
+}
+
+class ArduinoIDE {
+  constructor(app) {
+    this.app = app;
+    this.board = null;
+    const $ = id => document.getElementById(id);
+    this.modal = $('ide-modal');
+    if (!this.modal) return;
+    this.input = $('ide-input');
+    this.hl = $('ide-highlight');
+    this.gutter = $('ide-gutter');
+    this.errLine = $('ide-errline');
+    this.status = $('ide-status');
+    this.statusText = $('ide-status-text');
+    this.serial = $('ide-serial');
+    this.log = $('ide-serial-log');
+    this.examples = $('ide-examples');
+    this.lineHeight = 20;
+    this.errorLine = 0;
+    this.uploadStart = 0;
+    this.seenRuntime = null;
+    this.serialSeen = -1;
+
+    for (const name of Object.keys(SKETCH_EXAMPLES)) {
+      const opt = document.createElement('option');
+      opt.value = name; opt.textContent = name;
+      this.examples.appendChild(opt);
+    }
+    $('ide-verify').addEventListener('click', () => this.verify());
+    $('ide-upload').addEventListener('click', () => this.upload());
+    $('ide-close').addEventListener('click', () => this.close());
+    $('ide-serial-clear').addEventListener('click', () => this.board?.clearSerial());
+    $('ide-serial-toggle').addEventListener('click', () => this.toggleSerial());
+    this.statusText.addEventListener('click', () => this.jumpToError());
+    this.examples.addEventListener('change', () => this.loadExample());
+    this.input.addEventListener('input', () => this.onInput());
+    this.input.addEventListener('scroll', () => this.syncScroll());
+    this.input.addEventListener('keydown', e => this.onEditorKey(e));
+    // Typing here must never reach the workbench shortcuts (Delete, R, push-button keys...).
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      this.modal.addEventListener(type, e => {
+        e.stopPropagation();
+        if (type !== 'keydown') return;
+        const mod = e.ctrlKey || e.metaKey;
+        if (e.key === 'Escape') { e.preventDefault(); this.close(); }
+        else if (mod && e.key.toLowerCase() === 'r') { e.preventDefault(); this.verify(); }
+        else if (mod && e.key.toLowerCase() === 'u') { e.preventDefault(); this.upload(); }
+      });
+    }
+    try { if (localStorage.getItem('circuitlab_ide_serial') === 'closed') this.toggleSerial(true); } catch { /* storage unavailable */ }
+  }
+
+  open(board) {
+    if (!this.modal) return;
+    this.board = board;
+    this.input.value = board.sketch;
+    this.examples.value = '';
+    this.errorLine = 0;
+    this.seenRuntime = null;
+    this.serialSeen = -1;
+    this.uploadStart = 0;
+    this.modal.hidden = false;
+    document.body.classList.add('ide-open');
+    this.render();
+    this.setStatus('idle', board.runtimeError
+      ? `Sketch stopped at line ${board.runtimeError.line}: ${board.runtimeError.message}` : 'Ready. Verify to compile, Upload to run on the board.');
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.poll(), 100);
+    this.input.focus();
+  }
+
+  close() {
+    if (!this.modal || this.modal.hidden) return;
+    this.modal.hidden = true;
+    document.body.classList.remove('ide-open');
+    clearInterval(this.timer);
+    this.board = null;
+  }
+
+  render() {
+    const code = this.input.value;
+    this.hl.innerHTML = highlightCpp(code);
+    const lines = code.split('\n').length;
+    this.gutter.innerHTML = Array.from({ length: lines }, (_, i) =>
+      `<div${i + 1 === this.errorLine ? ' class="ide-bad"' : ''}>${i + 1}</div>`).join('');
+    this.syncScroll();
+  }
+
+  syncScroll() {
+    const { scrollTop, scrollLeft } = this.input;
+    this.hl.style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
+    this.gutter.style.transform = `translateY(${-scrollTop}px)`;
+    this.errLine.hidden = !this.errorLine;
+    this.errLine.style.transform = `translateY(${(this.errorLine - 1) * this.lineHeight - scrollTop}px)`;
+  }
+
+  onInput() {
+    this.board.sketch = this.input.value; // saved with the circuit
+    this.errorLine = 0;
+    this.render();
+  }
+
+  onEditorKey(e) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      this.insert('  ');
+    } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+      const { value, selectionStart: at } = this.input;
+      const before = value.slice(0, at);
+      const line = before.slice(before.lastIndexOf('\n') + 1);
+      const indent = /^[ \t]*/.exec(line)[0] + (/\{\s*$/.test(line) ? '  ' : '');
+      e.preventDefault();
+      this.insert(`\n${indent}`);
+    }
+  }
+
+  insert(text) {
+    this.input.focus();
+    if (!document.execCommand('insertText', false, text)) { // keeps native undo where available
+      this.input.setRangeText(text, this.input.selectionStart, this.input.selectionEnd, 'end');
+      this.onInput();
+    }
+  }
+
+  setStatus(state, text, line = 0) {
+    this.status.dataset.state = state;
+    this.statusText.textContent = text;
+    this.statusText.classList.toggle('is-link', !!line);
+    this.errorLine = line;
+    this.render();
+  }
+
+  jumpToError() {
+    if (!this.errorLine) return;
+    const lines = this.input.value.split('\n');
+    let offset = 0;
+    for (let i = 0; i < this.errorLine - 1; i++) offset += lines[i].length + 1;
+    this.input.focus();
+    this.input.setSelectionRange(offset, offset + (lines[this.errorLine - 1] || '').length);
+    this.input.scrollTop = Math.max(0, (this.errorLine - 4) * this.lineHeight);
+    this.syncScroll();
+  }
+
+  verify() {
+    if (!this.board) return false;
+    const result = this.board.verifySketch(this.input.value);
+    if (result.ok) {
+      this.setStatus('ok', `Done compiling. ${this.input.value.split('\n').length} lines, no errors.`);
+      return true;
+    }
+    this.setStatus('error', `Line ${result.line}: ${result.message}`, result.line);
+    return false;
+  }
+
+  upload() {
+    if (!this.board) return;
+    this.uploadStart = 0;
+    const result = this.board.uploadSketch(this.input.value);
+    if (!result.ok) {
+      this.setStatus('error', result.line ? `Line ${result.line}: ${result.message}` : result.message, result.line || 0);
+      return;
+    }
+    this.seenRuntime = null;
+    this.uploadStart = performance.now();
+    this.setStatus('busy', 'Uploading to Arduino Uno…');
+  }
+
+  loadExample() {
+    const name = this.examples.value;
+    if (!name) return;
+    const stock = Object.values(SKETCH_EXAMPLES).includes(this.input.value);
+    if (!stock && !confirm('Replace the current sketch with this example?')) { this.examples.value = ''; return; }
+    this.input.value = SKETCH_EXAMPLES[name];
+    this.input.scrollTop = 0;
+    this.onInput();
+    this.setStatus('idle', `Loaded example "${name}". Press Upload to run it.`);
+    this.examples.value = '';
+  }
+
+  toggleSerial(forceClosed) {
+    const closed = forceClosed ?? !this.serial.classList.contains('collapsed');
+    this.serial.classList.toggle('collapsed', closed);
+    document.getElementById('ide-serial-toggle').setAttribute('aria-expanded', String(!closed));
+    try { localStorage.setItem('circuitlab_ide_serial', closed ? 'closed' : 'open'); } catch { /* storage unavailable */ }
+  }
+
+  poll() {
+    const board = this.board;
+    if (!board || !this.app.simulator.components.includes(board)) { this.close(); return; }
+
+    if (this.uploadStart) {
+      if (board.uploadTimer <= 0) {
+        this.uploadStart = 0;
+        this.setStatus('ok', 'Done uploading. The sketch is running.');
+      } else if (performance.now() - this.uploadStart > 5000) {
+        this.uploadStart = 0;
+        this.setStatus('error', 'Upload failed: the board has no power.');
+      }
+    }
+    const runtime = board.runtimeError;
+    if (runtime !== this.seenRuntime && !this.uploadStart) {
+      this.seenRuntime = runtime;
+      if (runtime) this.setStatus('error', `Sketch stopped at line ${runtime.line}: ${runtime.message}`, runtime.line);
+    }
+    if (board.serialVersion !== this.serialSeen) {
+      this.serialSeen = board.serialVersion;
+      const stick = this.log.scrollTop + this.log.clientHeight >= this.log.scrollHeight - 24;
+      this.log.textContent = board.serialText;
+      if (stick) this.log.scrollTop = this.log.scrollHeight;
+    }
+  }
+}
+
 export class App {
   constructor(WorkbenchClass) {
     this.simulator = new Simulator();
@@ -127,11 +367,12 @@ export class App {
       onViewChange: zoom => this.onViewChange(zoom),
     });
 
+    this.ide = new ArduinoIDE(this);
     this.bindSidebars();
+    this.bindBoardEditorShortcut();
     this.buildCategorizedStore();
     this.bindProjectManager();
     this.bindToolbar();
-    this.bindArduinoIDE();
     this.onSelectionChange(null);
 
     // Load circuit from URL hash if shared link was opened
@@ -140,8 +381,25 @@ export class App {
     setInterval(() => {
       const sel = this.workbench.selection;
       if (this.readoutEl && sel) this.readoutEl.textContent = sel.getReadout();
-      this.refreshArduinoIDE();
     }, 120);
+  }
+
+  /** Double-clicking an Arduino board on the canvas opens its code editor. */
+  bindBoardEditorShortcut() {
+    document.getElementById('workbench-canvas')?.addEventListener('dblclick', e => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const world = this.workbench.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      const boards = this.simulator.components.filter(c => typeof c.uploadSketch === 'function');
+      for (const board of boards.reverse()) {
+        const local = board.toLocalPoint(world.x, world.y);
+        const b = board.bounds;
+        if (local.x < b.x0 || local.x > b.x1 || local.y < b.y0 || local.y > b.y1) continue;
+        if (board.isHotspot?.(local)) continue; // RESET button and USB plug keep their own click action
+        this.workbench.select(board);
+        this.ide.open(board);
+        return;
+      }
+    });
   }
 
   /* ---------- Right Sidebar: Categorized Accordion Store ---------- */
@@ -154,7 +412,7 @@ export class App {
 
     STORE_CATEGORIES.forEach((cat, catIdx) => {
       const section = document.createElement('div');
-      section.className = 'store-category' + (catIdx > 2 ? ' collapsed' : '');
+      section.className = 'store-category' + (catIdx > 3 ? ' collapsed' : '');
 
       const header = document.createElement('button');
       header.type = 'button';
@@ -542,208 +800,6 @@ export class App {
     this.statusText.textContent = st.text;
   }
 
-  /* ---------- Arduino IDE: editor, compiler feedback & Serial Monitor ---------- */
-  bindArduinoIDE() {
-    const byId = id => document.getElementById(id);
-    this.ide = {
-      modal: byId('arduino-ide-modal'),
-      code: byId('ide-code-input'),
-      highlight: byId('ide-highlight-code'),
-      highlightPane: byId('ide-highlight'),
-      lineNumbers: byId('ide-line-numbers'),
-      status: byId('ide-statusbar'),
-      statusMessage: byId('ide-status-message'),
-      serialPanel: byId('ide-serial-panel'),
-      serialOutput: byId('ide-serial-output'),
-      serialBaud: byId('ide-serial-baud'),
-      examples: byId('ide-examples'),
-      board: null,
-      lastSerialRevision: -1,
-    };
-    const ide = this.ide;
-    if (!ide.modal || !ide.code) return;
-
-    byId('ide-close')?.addEventListener('click', () => this.closeArduinoIDE());
-    ide.modal.querySelector('[data-ide-close]')?.addEventListener('click', () => this.closeArduinoIDE());
-    byId('ide-verify')?.addEventListener('click', () => this.verifyArduinoSketch());
-    byId('ide-upload')?.addEventListener('click', () => this.uploadArduinoSketch());
-    byId('ide-serial-clear')?.addEventListener('click', () => {
-      ide.board?.clearSerialMonitor?.();
-      this.refreshArduinoIDE(true);
-    });
-    byId('ide-serial-toggle')?.addEventListener('click', () => {
-      const collapsed = ide.serialPanel.classList.toggle('collapsed');
-      byId('ide-serial-toggle').setAttribute('aria-expanded', String(!collapsed));
-    });
-    ide.code.addEventListener('input', () => {
-      if (ide.board) ide.board.sketchCode = ide.code.value;
-      this.renderArduinoCode();
-      this.setArduinoIDEStatus('Editing sketch · Verify to check syntax.', 'idle');
-    });
-    ide.code.addEventListener('scroll', () => this.syncArduinoEditorScroll());
-    ide.code.addEventListener('keydown', event => {
-      if (event.key === 'Tab') {
-        event.preventDefault();
-        const start = ide.code.selectionStart, end = ide.code.selectionEnd;
-        ide.code.setRangeText('  ', start, end, 'end');
-        ide.code.dispatchEvent(new Event('input', { bubbles: true }));
-      } else if (event.key === 'Enter') {
-        const before = ide.code.value.slice(0, ide.code.selectionStart);
-        const currentLine = before.slice(before.lastIndexOf('\n') + 1);
-        const indent = (currentLine.match(/^\s*/) || [''])[0];
-        if (indent) {
-          event.preventDefault();
-          const start = ide.code.selectionStart, end = ide.code.selectionEnd;
-          ide.code.setRangeText(`\n${indent}`, start, end, 'end');
-          ide.code.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      } else if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-        event.preventDefault();
-        if (event.shiftKey) this.verifyArduinoSketch();
-        else this.uploadArduinoSketch();
-      }
-    });
-    ide.examples?.addEventListener('change', () => {
-      const examples = this.getArduinoExamples();
-      const source = examples[ide.examples.value];
-      if (!source) return;
-      ide.code.value = source;
-      if (ide.board) ide.board.sketchCode = source;
-      this.renderArduinoCode();
-      this.setArduinoIDEStatus(`${ide.examples.options[ide.examples.selectedIndex].text} example loaded · Upload to run.`, 'idle');
-      ide.code.focus();
-    });
-    window.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && ide.modal.getAttribute('aria-hidden') === 'false') this.closeArduinoIDE();
-    });
-
-    // The workbench selects on the first click; the following double-click opens
-    // the editor for the selected Arduino board (including a double-click on its MCU).
-    document.getElementById('workbench-canvas')?.addEventListener('dblclick', () => {
-      const selected = this.workbench.selection;
-      if (selected?.type === 'arduino-uno') this.openArduinoIDE(selected);
-    });
-  }
-
-  getArduinoExamples() {
-    return {
-      blink: `void setup() {\n  pinMode(13, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(13, HIGH);\n  delay(1000);\n  digitalWrite(13, LOW);\n  delay(1000);\n}`,
-      button: `const int buttonPin = 2;\nconst int ledPin = 13;\n\nvoid setup() {\n  pinMode(buttonPin, INPUT_PULLUP);\n  pinMode(ledPin, OUTPUT);\n}\n\nvoid loop() {\n  if (digitalRead(buttonPin) == LOW) {\n    digitalWrite(ledPin, HIGH);\n  } else {\n    digitalWrite(ledPin, LOW);\n  }\n}`,
-      potentiometer: `int sensorValue = 0;\n\nvoid setup() {\n  Serial.begin(9600);\n}\n\nvoid loop() {\n  sensorValue = analogRead(A0);\n  Serial.println(sensorValue);\n  delay(100);\n}`,
-      pwm: `const int ledPin = 9;\nint brightness = 0;\nint fadeAmount = 5;\n\nvoid setup() {\n  pinMode(ledPin, OUTPUT);\n}\n\nvoid loop() {\n  analogWrite(ledPin, brightness);\n  brightness += fadeAmount;\n  if (brightness <= 0 || brightness >= 255) {\n    fadeAmount = -fadeAmount;\n  }\n  delay(30);\n}`,
-      serial: `unsigned long counter = 0;\n\nvoid setup() {\n  Serial.begin(9600);\n  Serial.println("Hello from CircuitLab!");\n}\n\nvoid loop() {\n  Serial.print("Message number: ");\n  Serial.println(counter);\n  counter++;\n  delay(1000);\n}`,
-    };
-  }
-
-  openArduinoIDE(board) {
-    if (!board || board.type !== 'arduino-uno' || !this.ide?.modal) return;
-    this.ide.board = board;
-    const source = typeof board.sketchCode === 'string' ? board.sketchCode : this.getArduinoExamples().blink;
-    this.ide.code.value = source;
-    this.renderArduinoCode();
-    this.ide.serialPanel?.classList.remove('collapsed');
-    document.getElementById('ide-serial-toggle')?.setAttribute('aria-expanded', 'true');
-    this.ide.modal.setAttribute('aria-hidden', 'false');
-    document.body.classList.add('arduino-ide-open');
-    this.ide.lastSerialRevision = -1;
-    this.refreshArduinoIDE(true);
-    const status = board.sketchRunning ? 'Sketch is running on the selected Arduino Uno.' : 'Ready · Edit your sketch, then Verify or Upload.';
-    this.setArduinoIDEStatus(status, board.sketchRunning ? 'success' : 'idle');
-    requestAnimationFrame(() => this.ide.code.focus());
-  }
-
-  closeArduinoIDE() {
-    if (!this.ide?.modal) return;
-    if (this.ide.board && this.ide.code) this.ide.board.sketchCode = this.ide.code.value;
-    this.ide.modal.setAttribute('aria-hidden', 'true');
-    document.body.classList.remove('arduino-ide-open');
-  }
-
-  setArduinoIDEStatus(message, state = 'idle') {
-    if (!this.ide?.status) return;
-    this.ide.status.dataset.state = state;
-    this.ide.statusMessage.textContent = message;
-  }
-
-  renderArduinoCode() {
-    const ide = this.ide;
-    if (!ide?.code || !ide.highlight || !ide.lineNumbers) return;
-    const source = ide.code.value;
-    const escapeHTML = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    const tokenPattern = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#\s*[^\n]*|\b(?:void|int|long|float|double|bool|boolean|byte|char|short|unsigned|signed|const|volatile|return|if|else|for|while|break|continue)\b|\b(?:HIGH|LOW|OUTPUT|INPUT|INPUT_PULLUP|A0|A1|A2|A3|A4|A5|LED_BUILTIN|DEC|HEX)\b|\b(?:setup|loop|pinMode|digitalWrite|digitalRead|analogRead|analogWrite|delay|millis|micros|Serial|begin|print|println)\b|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)/g;
-    const chunks = [];
-    let cursor = 0, match;
-    while ((match = tokenPattern.exec(source))) {
-      chunks.push(escapeHTML(source.slice(cursor, match.index)));
-      const token = match[0];
-      let cls = 'tok-keyword';
-      if (token.startsWith('//') || token.startsWith('/*')) cls = 'tok-comment';
-      else if (token.startsWith('"') || token.startsWith("'")) cls = 'tok-string';
-      else if (token.startsWith('#')) cls = 'tok-preprocessor';
-      else if (/^\d/.test(token)) cls = 'tok-number';
-      else if (/^(HIGH|LOW|OUTPUT|INPUT|INPUT_PULLUP|A[0-5]|LED_BUILTIN|DEC|HEX)$/.test(token)) cls = 'tok-constant';
-      else if (/^(setup|loop|pinMode|digitalWrite|digitalRead|analogRead|analogWrite|delay|millis|micros|Serial|begin|print|println)$/.test(token)) cls = 'tok-function';
-      else if (/^(int|long|float|double|bool|boolean|byte|char|short|unsigned|signed)$/.test(token)) cls = 'tok-type';
-      chunks.push(`<span class="${cls}">${escapeHTML(token)}</span>`);
-      cursor = tokenPattern.lastIndex;
-    }
-    chunks.push(escapeHTML(source.slice(cursor)));
-    ide.highlight.innerHTML = chunks.join('') + (source.endsWith('\n') ? ' ' : '');
-    const lineCount = Math.max(1, source.split('\n').length);
-    ide.lineNumbers.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
-    this.syncArduinoEditorScroll();
-  }
-
-  syncArduinoEditorScroll() {
-    const ide = this.ide;
-    if (!ide?.code || !ide.highlightPane || !ide.lineNumbers) return;
-    const transform = `translate(${-ide.code.scrollLeft}px, ${-ide.code.scrollTop}px)`;
-    ide.highlightPane.style.transform = transform;
-    ide.lineNumbers.scrollTop = ide.code.scrollTop;
-  }
-
-  verifyArduinoSketch() {
-    const board = this.ide?.board;
-    if (!board) return;
-    board.sketchCode = this.ide.code.value;
-    const result = board.verifySketch(board.sketchCode);
-    if (result.ok) this.setArduinoIDEStatus('✓ Verify successful · No syntax errors found.', 'success');
-    else this.setArduinoIDEStatus(`Syntax error on line ${result.line}: ${result.message}`, 'error');
-  }
-
-  uploadArduinoSketch() {
-    const board = this.ide?.board;
-    if (!board) return;
-    board.sketchCode = this.ide.code.value;
-    const result = board.uploadSketch(board.sketchCode);
-    if (result.ok) {
-      this.setArduinoIDEStatus('→ Upload complete · Sketch running on Arduino Uno.', 'success');
-      this.renderInspector(board);
-      this.refreshArduinoIDE(true);
-    } else {
-      this.setArduinoIDEStatus(`${result.line ? `Line ${result.line}: ` : ''}${result.message || 'Upload failed.'}`, 'error');
-    }
-  }
-
-  refreshArduinoIDE(force = false) {
-    const ide = this.ide;
-    if (!ide?.modal || ide.modal.getAttribute('aria-hidden') !== 'false' || !ide.board) return;
-    const board = ide.board;
-    const revision = Number(board._serialRevision) || 0;
-    if (!force && revision === ide.lastSerialRevision) return;
-    const output = board.serialOutput || '';
-    if (ide.serialOutput.textContent !== output) {
-      ide.serialOutput.textContent = output || 'Serial Monitor ready.';
-      ide.serialOutput.scrollTop = ide.serialOutput.scrollHeight;
-    }
-    ide.serialBaud.textContent = `${board.serialBaud || 9600} baud`;
-    ide.lastSerialRevision = revision;
-    if (board._sketchRunner?.error) {
-      const error = board._sketchRunner.error;
-      this.setArduinoIDEStatus(`Runtime error on line ${error.line}: ${error.message}`, 'error');
-    }
-  }
-
   onSelectionChange(sel) {
     this.deleteBtn.disabled = !sel;
     if (this.rotateBtn) this.rotateBtn.disabled = !(sel instanceof Component);
@@ -782,7 +838,6 @@ export class App {
     wb.resetView();
     const board = sim.addComponent(createComponent('arduino-uno', 0, 0));
     board.usbPlugged = true;
-    board.blinkEnabled = true;
     board.resetMCU();
     wb.select(board);
     wb.fitView();
@@ -1239,13 +1294,13 @@ export class App {
     chip.textContent = sel.displayName;
     root.appendChild(chip);
 
-    if (sel.type === 'arduino-uno') {
-      const ideButton = document.createElement('button');
-      ideButton.type = 'button';
-      ideButton.className = 'btn btn-primary btn-small arduino-ide-open-button';
-      ideButton.textContent = '</> Code Editor';
-      ideButton.addEventListener('click', () => this.openArduinoIDE(sel));
-      root.appendChild(ideButton);
+    if (typeof sel.uploadSketch === 'function') {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'btn btn-primary btn-small';
+      edit.textContent = '</> Code Editor';
+      edit.addEventListener('click', () => this.ide.open(sel));
+      root.appendChild(edit);
     }
 
     for (const prop of sel.getProperties()) {

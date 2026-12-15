@@ -141,63 +141,39 @@
       </div>
     </aside>
 
-    <!-- ================= Arduino IDE: Sketch Editor + Serial Monitor ================= -->
-    <div id="arduino-ide-modal" class="arduino-ide-modal" aria-hidden="true">
-      <div class="ide-backdrop" data-ide-close></div>
-      <section class="ide-window" role="dialog" aria-modal="true" aria-labelledby="ide-title">
-        <header class="ide-header">
-          <div class="ide-brand">
-            <span class="ide-infinity" aria-hidden="true">∞</span>
-            <div><strong id="ide-title">Arduino IDE</strong><small>Arduino Uno R3 · ATmega328P</small></div>
-          </div>
-          <div class="ide-header-actions">
-            <button id="ide-verify" class="ide-action" type="button" title="Verify sketch">✓ <span>Verify</span></button>
-            <button id="ide-upload" class="ide-action ide-upload" type="button" title="Upload sketch to Arduino">→ <span>Upload</span></button>
-            <label class="ide-example-wrap" for="ide-examples">
-              <span>Sketch Examples</span>
-              <select id="ide-examples" aria-label="Sketch Examples">
-                <option value="">Choose example…</option>
-                <option value="blink">Blink</option>
-                <option value="button">Button + LED</option>
-                <option value="potentiometer">Potentiometer Analog Read</option>
-                <option value="pwm">PWM Fade</option>
-                <option value="serial">Serial Hello</option>
-              </select>
-            </label>
-            <button id="ide-close" class="ide-close" type="button" aria-label="Close Arduino IDE" title="Close">✕</button>
-          </div>
-        </header>
-        <div class="ide-subbar">
-          <span class="ide-board-pill"><span class="ide-board-dot"></span> Arduino Uno</span>
-          <span class="ide-subbar-hint">C++ Sketch · ATmega328P · 16 MHz</span>
+  </div>
+
+  <!-- ================= Arduino IDE: code editor + Serial Monitor ================= -->
+  <div id="ide-modal" class="ide-modal" hidden role="dialog" aria-modal="true" aria-label="Arduino IDE">
+    <div class="ide-window">
+      <header class="ide-bar">
+        <button id="ide-verify" class="ide-btn" type="button" title="Verify (Ctrl+R)"><span class="ide-ico">✓</span><span class="ide-lbl">Verify</span></button>
+        <button id="ide-upload" class="ide-btn" type="button" title="Upload (Ctrl+U)"><span class="ide-ico">→</span><span class="ide-lbl">Upload</span></button>
+        <select id="ide-examples" class="ide-select" aria-label="Sketch Examples">
+          <option value="" selected>Sketch Examples ▾</option>
+        </select>
+        <span id="ide-title" class="ide-title">sketch.ino · Arduino Uno</span>
+        <button id="ide-close" class="ide-btn ide-close" type="button" aria-label="Close editor">✕</button>
+      </header>
+      <div class="ide-tabs"><span class="ide-tab">sketch.ino</span></div>
+      <div class="ide-editor">
+        <div class="ide-gutter-wrap" aria-hidden="true"><div id="ide-gutter" class="ide-gutter"></div></div>
+        <div class="ide-code">
+          <div id="ide-errline" class="ide-errline" hidden></div>
+          <pre class="ide-pre" aria-hidden="true"><code id="ide-highlight"></code></pre>
+          <textarea id="ide-input" class="ide-input" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" wrap="off" aria-label="Arduino sketch code"></textarea>
         </div>
-        <main class="ide-main">
-          <section class="ide-editor-panel" aria-label="C++ code editor">
-            <div class="ide-editor-caption"><span>●</span> <b>sketch.ino</b><span class="ide-editor-caption-right">C++</span></div>
-            <div class="ide-editor-stage" id="ide-editor-stage">
-              <div id="ide-line-numbers" class="ide-line-numbers" aria-hidden="true">1</div>
-              <div class="ide-code-stack">
-                <pre id="ide-highlight" class="ide-highlight" aria-hidden="true"><code id="ide-highlight-code"></code></pre>
-                <textarea id="ide-code-input" class="ide-code-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Arduino C++ sketch" aria-describedby="ide-status-message"></textarea>
-              </div>
-            </div>
-          </section>
-          <section id="ide-serial-panel" class="ide-serial-panel" aria-label="Serial Monitor">
-            <div class="ide-serial-header">
-              <button id="ide-serial-toggle" class="ide-serial-toggle" type="button" aria-expanded="true" aria-controls="ide-serial-output"><span class="ide-collapse-arrow">▾</span> Serial Monitor <span id="ide-serial-baud" class="ide-baud">9600 baud</span></button>
-              <button id="ide-serial-clear" class="ide-clear" type="button">Clear</button>
-            </div>
-            <pre id="ide-serial-output" class="ide-serial-output" aria-live="polite" aria-label="Serial output">Serial Monitor ready.</pre>
-          </section>
-        </main>
-        <footer class="ide-statusbar" id="ide-statusbar" data-state="idle">
-          <span class="ide-status-indicator"></span>
-          <span id="ide-status-message">Ready · Edit your sketch, then Verify or Upload.</span>
-          <span class="ide-status-shortcut">Ctrl + Enter: Upload</span>
-        </footer>
+      </div>
+      <div id="ide-status" class="ide-status" data-state="idle" role="status"><span id="ide-status-text">Ready.</span></div>
+      <section id="ide-serial" class="ide-serial">
+        <div class="ide-serial-head">
+          <button id="ide-serial-toggle" class="ide-serial-toggle" type="button" aria-expanded="true"><span class="ide-caret">▼</span> Serial Monitor</button>
+          <span class="ide-baud">9600 baud</span>
+          <button id="ide-serial-clear" class="ide-clear" type="button">Clear</button>
+        </div>
+        <pre id="ide-serial-log" class="ide-serial-log" aria-live="off"></pre>
       </section>
     </div>
-
   </div>
 
   <script type="module" src="js/main.js"></script>
