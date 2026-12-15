@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1, interactive-widget=resizes-content" />
+  <title>CircuitLab – Next-Gen Interactive Electronics Workbench</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+
+    <!-- ================= Left Sidebar: Project Manager ================= -->
+    <aside id="left-sidebar" class="sidebar sidebar-left" aria-label="Project Manager">
+
+      <div class="sidebar-inner">
+        <div class="sidebar-head">
+          <button class="sheet-close" type="button" data-close-panels aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          <h2>Project Manager</h2>
+          <p>Save, load, export, or share circuits via URL</p>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Save &amp; Export</div>
+          <div class="pm-row">
+            <input id="save-name" class="input-text" type="text" placeholder="Circuit name (e.g. 555 Blinker)" maxlength="48" />
+            <button id="btn-save-local" class="btn btn-primary btn-small" type="button">Save</button>
+          </div>
+          <div class="pm-actions-grid">
+            <button id="btn-export-json" class="btn btn-small" type="button">Export .JSON</button>
+            <button id="btn-import-json" class="btn btn-small" type="button">Import .JSON</button>
+            <input id="file-import-json" type="file" accept=".json,application/json" hidden />
+          </div>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Share Circuit</div>
+          <button id="btn-share-link" class="btn btn-small btn-full" type="button">🔗 Copy Shareable Link</button>
+          <div id="share-feedback" class="pm-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="pm-section">
+          <div class="pm-label">Demo Presets</div>
+          <div id="preset-list" class="pm-list"></div>
+        </div>
+
+        <div class="pm-section pm-section-grow">
+          <div class="pm-label">Saved Circuits (Browser)</div>
+          <div id="saved-list" class="pm-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================= Main Area: Toolbar + Infinite Workbench ================= -->
+    <main class="main">
+      <header class="toolbar">
+        <button id="toggle-left-sidebar" class="panel-btn" type="button" title="Project Manager" aria-label="Toggle Project Manager" aria-controls="left-sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9.5 4v16"/></svg></button>
+
+        <div class="brand">
+          <span class="brand-mark">⚡</span>
+          <div class="brand-text">
+            <span class="brand-name">CircuitLab</span>
+            <span class="brand-sub">SPICE-Grade Workbench</span>
+          </div>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-group">
+          <button id="btn-clear" class="btn" type="button">Clear</button>
+          <button id="btn-delete" class="btn btn-danger" type="button" disabled>Delete</button>
+          <button id="btn-rotate" class="btn" type="button" disabled>Rotate (R)</button>
+          <button id="btn-demo" class="btn btn-primary" type="button">Load Demo</button>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <!-- Property editor for the selected component / wire -->
+        <div id="inspector" class="inspector" aria-live="polite"></div>
+
+        <div id="status" class="status-pill" data-state="idle">
+          <span class="status-dot"></span>
+          <span id="status-text">Add a power source</span>
+        </div>
+
+        <button id="toggle-right-sidebar" class="panel-btn" type="button" title="Components Store" aria-label="Toggle Components Store" aria-controls="right-sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M14.5 4v16"/></svg></button>
+      </header>
+
+      <section class="workbench">
+        <canvas id="workbench-canvas"></canvas>
+
+        <!-- Wire drawing actions (replaces right-click / Esc on touch screens) -->
+        <div id="draft-bar" class="draft-bar" hidden>
+          <span class="draft-hint">Tap to add a bend · tap a pin to finish</span>
+          <button id="btn-draft-undo" type="button">Undo bend</button>
+          <button id="btn-draft-cancel" type="button">Cancel</button>
+        </div>
+
+        <div id="toast" class="toast" role="status"></div>
+
+        <!-- Floating Viewport Controls -->
+        <div class="viewport-hud">
+          <button id="btn-sound" class="hud-btn" type="button" title="Sound on / off" aria-label="Sound on or off" aria-pressed="true">🔊</button>
+          <button id="btn-zoom-out" class="hud-btn" type="button" title="Zoom Out">−</button>
+          <button id="zoom-readout" class="hud-zoom" type="button" title="Reset to 100%">100%</button>
+          <button id="btn-zoom-in" class="hud-btn" type="button" title="Zoom In">+</button>
+          <div class="hud-sep"></div>
+          <button id="btn-reset-view" class="hud-btn" type="button" title="Fit circuit to screen" aria-label="Fit circuit to screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V6a2 2 0 012-2h3M15 4h3a2 2 0 012 2v3M20 15v3a2 2 0 01-2 2h-3M9 20H6a2 2 0 01-2-2v-3"/></svg></button>
+        </div>
+      </section>
+    </main>
+
+
+    <!-- ================= Phone bottom dock ================= -->
+    <nav class="dock" aria-label="Quick actions">
+      <button type="button" class="dock-btn" data-panel="left-sidebar"><span class="dock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg></span><span>Projects</span></button>
+      <button type="button" class="dock-btn" data-proxy="btn-rotate" disabled><span class="dock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 10-2.3 6.3M20 4v7h-7"/></svg></span><span>Rotate</span></button>
+      <button type="button" class="dock-btn dock-main" data-panel="right-sidebar"><span class="dock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span><span>Parts</span></button>
+      <button type="button" class="dock-btn" data-proxy="btn-delete" disabled><span class="dock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></span><span>Delete</span></button>
+      <button type="button" class="dock-btn" data-proxy="btn-demo"><span class="dock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg></span><span>Demo</span></button>
+    </nav>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <!-- ================= Right Sidebar: Categorized Components Store ================= -->
+    <aside id="right-sidebar" class="sidebar sidebar-right" aria-label="Components Store">
+
+      <div class="sidebar-inner">
+        <div class="sidebar-head">
+          <button class="sheet-close" type="button" data-close-panels aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          <h2>Components Store</h2>
+          <p class="hint-fine">Drag onto workbench or double-click to place</p>
+          <p class="hint-touch">Tap a part to place it on the workbench</p>
+        </div>
+
+        <div class="store-search-wrap">
+          <input id="store-search" class="input-text" type="search" placeholder="Search parts (e.g. 555, MOSFET, Zener)..." />
+        </div>
+
+        <div id="component-store" class="component-store"></div>
+      </div>
+    </aside>
+
+    <!-- ================= Arduino IDE: Sketch Editor + Serial Monitor ================= -->
+    <div id="arduino-ide-modal" class="arduino-ide-modal" aria-hidden="true">
+      <div class="ide-backdrop" data-ide-close></div>
+      <section class="ide-window" role="dialog" aria-modal="true" aria-labelledby="ide-title">
+        <header class="ide-header">
+          <div class="ide-brand">
+            <span class="ide-infinity" aria-hidden="true">∞</span>
+            <div><strong id="ide-title">Arduino IDE</strong><small>Arduino Uno R3 · ATmega328P</small></div>
+          </div>
+          <div class="ide-header-actions">
+            <button id="ide-verify" class="ide-action" type="button" title="Verify sketch">✓ <span>Verify</span></button>
+            <button id="ide-upload" class="ide-action ide-upload" type="button" title="Upload sketch to Arduino">→ <span>Upload</span></button>
+            <label class="ide-example-wrap" for="ide-examples">
+              <span>Sketch Examples</span>
+              <select id="ide-examples" aria-label="Sketch Examples">
+                <option value="">Choose example…</option>
+                <option value="blink">Blink</option>
+                <option value="button">Button + LED</option>
+                <option value="potentiometer">Potentiometer Analog Read</option>
+                <option value="pwm">PWM Fade</option>
+                <option value="serial">Serial Hello</option>
+              </select>
+            </label>
+            <button id="ide-close" class="ide-close" type="button" aria-label="Close Arduino IDE" title="Close">✕</button>
+          </div>
+        </header>
+        <div class="ide-subbar">
+          <span class="ide-board-pill"><span class="ide-board-dot"></span> Arduino Uno</span>
+          <span class="ide-subbar-hint">C++ Sketch · ATmega328P · 16 MHz</span>
+        </div>
+        <main class="ide-main">
+          <section class="ide-editor-panel" aria-label="C++ code editor">
+            <div class="ide-editor-caption"><span>●</span> <b>sketch.ino</b><span class="ide-editor-caption-right">C++</span></div>
+            <div class="ide-editor-stage" id="ide-editor-stage">
+              <div id="ide-line-numbers" class="ide-line-numbers" aria-hidden="true">1</div>
+              <div class="ide-code-stack">
+                <pre id="ide-highlight" class="ide-highlight" aria-hidden="true"><code id="ide-highlight-code"></code></pre>
+                <textarea id="ide-code-input" class="ide-code-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Arduino C++ sketch" aria-describedby="ide-status-message"></textarea>
+              </div>
+            </div>
+          </section>
+          <section id="ide-serial-panel" class="ide-serial-panel" aria-label="Serial Monitor">
+            <div class="ide-serial-header">
+              <button id="ide-serial-toggle" class="ide-serial-toggle" type="button" aria-expanded="true" aria-controls="ide-serial-output"><span class="ide-collapse-arrow">▾</span> Serial Monitor <span id="ide-serial-baud" class="ide-baud">9600 baud</span></button>
+              <button id="ide-serial-clear" class="ide-clear" type="button">Clear</button>
+            </div>
+            <pre id="ide-serial-output" class="ide-serial-output" aria-live="polite" aria-label="Serial output">Serial Monitor ready.</pre>
+          </section>
+        </main>
+        <footer class="ide-statusbar" id="ide-statusbar" data-state="idle">
+          <span class="ide-status-indicator"></span>
+          <span id="ide-status-message">Ready · Edit your sketch, then Verify or Upload.</span>
+          <span class="ide-status-shortcut">Ctrl + Enter: Upload</span>
+        </footer>
+      </section>
+    </div>
+
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+<script src="auth.js"></script>
+
+</body>
+</html>
