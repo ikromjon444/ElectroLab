@@ -556,6 +556,15 @@ class Simulator {
     this._sourceCount = this.components.reduce((acc, c) => acc + (this.isPowerSource(c) ? 1 : 0), 0);
     this.ensureSolutionCapacity(nodeCount);
 
+    // Node numbers follow component order and wiring. When they change (a part is
+    // clicked and moved to the top, dragged onto a pin, a wire is added...) the saved
+    // solution belongs to a different numbering, so it must not seed the next solve.
+    const layout = this.components.map(c => `${c.id}:${c.nodes.join(',')}`).join('|');
+    if (layout !== this._layout) {
+      this._layout = layout;
+      this.hasLastSolution = false;
+    }
+
     const dtTotal = clamp(Number.isFinite(frameDt) ? frameDt : 1 / 60, 1e-4, MAX_FRAME_STEP);
     const substeps = Math.min(this.maxSubstepsPerFrame, Math.max(1, Math.ceil(dtTotal / this.maxSubstep)));
     const h = dtTotal / substeps;
@@ -742,17 +751,22 @@ class Simulator {
       if (this.isCapacitiveOrInductive(c)) c.timeStep = dt;
     }
 
-    if (this.hasLastSolution) {
+    const nonlinear = this.isNonlinearCircuit();
+    const maxIterations = nonlinear ? MAX_NR_ITERATIONS : 1;
+    const damping = 0.72;
+    let finalResult = null;
+    let converged = false;
+
+    // Start from the previous solution; if Newton cannot converge from there, retry from a
+    // clean seeded guess instead of accepting a wrong answer (which could trip the MCU fault model).
+    for (let attempt = 0; attempt < 2 && !converged; attempt++) {
+    if (attempt === 0 && this.hasLastSolution) {
       for (let node = 0; node < nodeCount; node++) this.guess[node] = this.lastSolution[node];
     } else {
       this.guess.fill(0, 0, nodeCount);
       this.seedNonlinearInitialGuess(this.guess);
     }
-
-    const nonlinear = this.isNonlinearCircuit();
-    const maxIterations = nonlinear ? MAX_NR_ITERATIONS : 1;
-    const damping = 0.72;
-    let finalResult = null;
+    finalResult = null;
 
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       this.mna.reset(nodeCount, sourceCount, SOLVER_GMIN);
@@ -771,12 +785,14 @@ class Simulator {
         if (delta > maxDelta) maxDelta = delta;
       }
 
-      if (!nonlinear || maxDelta <= NEWTON_VOLTAGE_TOLERANCE) break;
+      if (!nonlinear || maxDelta <= NEWTON_VOLTAGE_TOLERANCE) { converged = true; break; }
 
       for (let node = 1; node < nodeCount; node++) {
         const correction = clamp(solvedV[node] - this.guess[node], -MAX_NEWTON_VOLTAGE_STEP, MAX_NEWTON_VOLTAGE_STEP);
         this.guess[node] += damping * correction;
       }
+    }
+    if (!nonlinear) break;
     }
 
     if (!finalResult) return false;
